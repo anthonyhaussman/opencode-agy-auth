@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { OpenCodeV2PluginContext } from "../plugin/types";
+import type { OpenCodeV2PluginContext } from "./types";
 import type { AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import { classifyAgyError } from "./errors";

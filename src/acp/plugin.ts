@@ -1,0 +1,22 @@
+import { registerAgyAcpProvider } from "./register";
+import type { OpenCodeV2PluginContext, OpenCodeV2PluginDefinition } from "./types";
+
+/**
+ * Plugin id. It stays `google-agy` (the id of earlier releases) so hosts that
+ * already know this plugin see the same id after the upgrade.
+ */
+export const AGY_PLUGIN_ID = "google-agy";
+
+/** OpenCode v2 setup: registers the google-agy-acp provider. */
+export async function setupAgyPlugin(ctx: OpenCodeV2PluginContext): Promise<void> {
+  try {
+    await registerAgyAcpProvider(ctx);
+  } catch (e) {
+    console.warn(`[Agy Auth] google-agy-acp registration failed: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+export const agyPluginDefinition: OpenCodeV2PluginDefinition = {
+  id: AGY_PLUGIN_ID,
+  setup: setupAgyPlugin,
+};

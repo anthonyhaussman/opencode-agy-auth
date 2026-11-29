@@ -146,7 +146,7 @@ Handlers in built-in plugins read `ev.sessionID`, `ev.kind` (`"primary"` etc.),
 `ev.baseURL` and mutate `ev.headers[...]` / `ev.baseURL`. So the hook exists with
 mutable `headers`, `baseURL` and a `sessionID`: **true**. Note the repo's
 `@opencode-ai/plugin` 1.19.5 typings do not declare this hook name (only
-`http.request`/`http.response`/`retry` are used in `src/plugin/v2-session.ts`),
+`http.request`/`http.response`/`retry` were used, by the since-removed `google-agy` provider),
 so it must be typed locally. Not exercised with a probe plugin.
 
 ## Values for Task 2 (`src/acp/constants.ts`)
