@@ -8,7 +8,7 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, SESSION_HEADER, type AgyTier } from "./constants";
+import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER, type AgyTier } from "./constants";
 import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
@@ -98,7 +98,11 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
     .join("\n\n");
   const rawTier = (o.providerOptions?.[AGY_ACP_PROVIDER_ID] as { tier?: unknown } | undefined)?.tier;
   const tier = typeof rawTier === "string" && TIERS.has(rawTier) ? (rawTier as AgyTier) : undefined;
-  return { warnings, ctx: { key: headerValue(o.headers, SESSION_HEADER), system, tools, tier } };
+  // Side calls (title, summary, compaction...) run in a throwaway agy session so
+  // they never touch the stored conversation of the primary session.
+  const kind = headerValue(o.headers, KIND_HEADER);
+  const key = kind && kind !== "primary" ? undefined : headerValue(o.headers, SESSION_HEADER);
+  return { warnings, ctx: { key, system, tools, tier } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
