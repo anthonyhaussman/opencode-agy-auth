@@ -115,6 +115,14 @@ export interface AgyExit {
   stderrTail: string;
 }
 
+function sessionParams(p: NewSessionParams): Record<string, unknown> {
+  const params: Record<string, unknown> = { cwd: p.cwd, mcpServers: [] };
+  if (p.systemPromptAppend) {
+    params._meta = { antigravity: { systemPrompt: { append: p.systemPromptAppend } } };
+  }
+  return params;
+}
+
 const STDERR_TAIL_BYTES = 4096;
 const KILL_GRACE_MS = 2000;
 
@@ -291,12 +299,20 @@ export class AgyAcpProcess {
   }
 
   async newSession(p: NewSessionParams): Promise<NewSessionResult> {
-    const params: Record<string, unknown> = { cwd: p.cwd, mcpServers: [] };
-    if (p.systemPromptAppend) {
-      params._meta = { antigravity: { systemPrompt: { append: p.systemPromptAppend } } };
-    }
-    const res = await this.rpc<any>("session/new", params);
-    const sessionId: string = res.sessionId;
+    const res = await this.rpc<any>("session/new", sessionParams(p));
+    return this.applySelections(res.sessionId, res, p);
+  }
+
+  /**
+   * Reattaches a session agy persisted earlier (`session/resume` replays no history and keeps the
+   * prompt cache). Rejects when agy no longer knows the session.
+   */
+  async resumeSession(sessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
+    const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) });
+    return this.applySelections(sessionId, res ?? {}, p);
+  }
+
+  private async applySelections(sessionId: string, res: any, p: NewSessionParams): Promise<NewSessionResult> {
     const models: AcpModelInfo[] = res.models?.availableModels ?? [];
     const currentModelId: string | undefined = res.models?.currentModelId;
 

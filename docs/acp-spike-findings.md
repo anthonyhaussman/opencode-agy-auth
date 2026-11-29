@@ -338,3 +338,13 @@ Date: 2026-11-27. OpenCode 2.4.2. Audited through ACP only (no direct Code Assis
 - `session/new` `mcpServers` (stdio) was not exposed to the default agent in this run; the provider does not use that path (`mcpServers: []`).
 - antigravity-cli#1684: `systemPrompt.append` containing `tools.opencode.session_move` still ends with `RESOURCE_EXHAUSTED (code 429)` after about 141 s; `tools.opencode.sessionMove` answers in 5 s.
 - `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Session resume across a process restart (agy 1.5.20)
+
+Spike: `session/new`, two prompts, kill the `agy acp` process, start a new one, `initialize` + `authenticate`, then `session/load` or `session/resume` with the old `sessionId`, `cwd` and `mcpServers: []`, then a prompt that needs the earlier context.
+
+- Both methods restore the session: the next prompt recalls a code word given before the restart.
+- `session/load` replays the history as `user_message_chunk` / `agent_message_chunk` updates before it returns. `session/resume` returns without replaying anything, so it is the one the provider uses.
+- Both return `sessionId`, `models`, `modes`, `configOptions` and `_meta`, like `session/new`.
+- Google's prompt cache survives the restart: the prompt after `session/resume` reported `cachedReadTokens` 7690 of about 9960 input tokens, the same as a second prompt in the same process (7571). The first prompt of a fresh session reports 0.
+- `usage_update` carries `used` (tokens in the session context) and `size` (1048576 for `gemini-3.8-flash-high`). A prompt's `usage` is a per-prompt total, reported once in the `session/prompt` result.
