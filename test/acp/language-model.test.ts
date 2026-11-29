@@ -591,6 +591,38 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append).toBe("Generate a title");
   });
 
+  it("title_kind_uses_throwaway_even_with_session_header", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE], {
+      deps: { bridgeConnectTimeoutMs: 1 },
+    });
+    const parts = await run(
+      h,
+      opts([system("Generate a title"), user("hello")], {
+        tools: [READ_TOOL],
+        headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": "title" },
+      }),
+    );
+    expect(errorsOf(parts)).toHaveLength(0);
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    expect(h.bridge("tools/list")[0].response.result.tools).toEqual([]);
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(h.recv("session/close")).toHaveLength(1);
+    expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
+  });
+
+  it("primary_kind_keeps_the_session", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Hi")], reply: END }]);
+    const parts = await run(
+      h,
+      opts([user("hello")], {
+        headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": "primary" },
+      }),
+    );
+    expect(errorsOf(parts)).toHaveLength(0);
+    expect(h.recv("session/close")).toHaveLength(0);
+    expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(true);
+  });
+
   it("throwaway reports errors and still disposes", async () => {
     const h = harness([
       INIT,
