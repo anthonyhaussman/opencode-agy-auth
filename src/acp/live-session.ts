@@ -95,6 +95,8 @@ export interface LiveSessionConfig {
   tools: BridgeToolDef[];
   session: NewSessionParams;
   auth: AgyAuth;
+  /** agy session id stored for this OpenCode session; resumed instead of opening a new one when set. */
+  resumeId?: string;
 }
 
 function definedOnly<T extends object>(o: T | undefined): Partial<T> {
@@ -109,6 +111,8 @@ export class LiveSession implements PoolEntry {
   turn?: LiveTurn;
   dead = false;
   record?: SessionRecord;
+  /** True while the current agy session was resumed from the store (it already holds the history). */
+  resumed = false;
   readonly claimed = new Set<string>();
   readonly callOrder: string[] = [];
   private readonly toolCalls = new Map<string, AcpToolCall>();
@@ -160,7 +164,7 @@ export class LiveSession implements PoolEntry {
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
       });
       live = new LiveSession(proc, bridge, pending, config, deps.log);
-      const models = await live.openSession();
+      const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
       if (config.tools.length > 0) {
@@ -189,7 +193,26 @@ export class LiveSession implements PoolEntry {
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
     this.record = undefined;
+    this.resumed = false;
     return res.models;
+  }
+
+  /**
+   * Reattaches the stored agy session so history and prompt cache survive a process restart.
+   * Falls back to a new session when agy cannot resume it (expired, deleted, other machine).
+   */
+  async resumeOrOpen(sessionId: string): Promise<AcpModelInfo[]> {
+    try {
+      const res = await this.proc.resumeSession(sessionId, this.config.session);
+      this.agySessionId = res.sessionId;
+      this.resumed = true;
+      return res.models;
+    } catch (error) {
+      if (this.dead) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      this.log("warn", `agy session/resume failed, opening a new session: ${detail}`);
+      return this.openSession();
+    }
   }
 
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {

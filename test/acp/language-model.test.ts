@@ -742,16 +742,44 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
   });
 
-  it("respawns when the process died while idle", async () => {
+  it("resumes the stored agy session when the process died while idle", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
     const history = [user("hi")];
     await run(h, opts(history));
     const live = h.deps.pool.get("ses-1")!;
-    writeFileSync(path.join(h.dir, "scenario.json"), JSON.stringify([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]));
+    writeFileSync(
+      path.join(h.dir, "scenario.json"),
+      JSON.stringify([INIT, AUTH, { expect: "session/resume", reply: { models: NEW.reply.models } }, { expect: "session/prompt", reply: END }]),
+    );
+    await live.proc.dispose();
+    await run(h, opts([...history, { role: "assistant", content: [{ type: "text", text: "a" }] }, user("again")]));
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(promptTexts(h)[1]).toEqual(["again"]);
+    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s1");
+  });
+
+  it("opens a new session and replays history when resume fails", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const history = [user("hi")];
+    await run(h, opts(history));
+    const live = h.deps.pool.get("ses-1")!;
+    writeFileSync(
+      path.join(h.dir, "scenario.json"),
+      JSON.stringify([
+        INIT,
+        AUTH,
+        { expect: "session/resume", error: { code: -32602, message: "unknown session" } },
+        { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+        { expect: "session/prompt", reply: END },
+      ]),
+    );
     await live.proc.dispose();
     await run(h, opts([...history, { role: "assistant", content: [{ type: "text", text: "a" }] }, user("again")]));
     expect(h.starts()).toHaveLength(2);
     expect(promptTexts(h)[1]![0]).toContain("<conversation-checkpoint>");
+    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
   });
 
   it("idle_kill_closes_bridge_and_frees_slot", async () => {

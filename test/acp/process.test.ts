@@ -243,6 +243,43 @@ describe("AgyAcpProcess", () => {
     expect(t.recv("session/set_config_option")).toHaveLength(1);
   });
 
+  it("resumes a stored session with the same params and selections", async () => {
+    const t = setup([
+      INIT,
+      {
+        expect: "session/resume",
+        reply: {
+          models: { currentModelId: "m1", availableModels: [{ modelId: "m1" }] },
+          modes: { currentModeId: "auto" },
+        },
+      },
+      { expect: "session/set_model", reply: {} },
+      { expect: "session/set_config_option", reply: {} },
+      { expect: "session/set_config_option", reply: {} },
+    ]);
+    const p = await t.start();
+    const res = await p.resumeSession("old-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2", tier: "high" });
+    const sent = t.recv("session/resume")[0].message.params;
+    expect(sent).toEqual({
+      sessionId: "old-1",
+      cwd: "/w",
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: "sys" } } },
+    });
+    expect(res).toEqual({ sessionId: "old-1", models: [{ modelId: "m1" }], currentModelId: "m1" });
+    expect(t.recv("session/set_model")[0].message.params).toEqual({ sessionId: "old-1", modelId: "m2" });
+    expect(t.recv("session/set_config_option").map((e) => e.message.params.configId)).toEqual([
+      "thought_level",
+      "mode",
+    ]);
+  });
+
+  it("rejects when agy cannot resume the session", async () => {
+    const t = setup([INIT, { expect: "session/resume", error: { code: -32602, message: "unknown session" } }]);
+    const p = await t.start();
+    await expect(p.resumeSession("gone", { cwd: "/w" })).rejects.toThrow(/unknown session/);
+  });
+
   it("startup_timeout", async () => {
     const t = setup([{ expect: "initialize" }], { startupTimeoutMs: 50 });
     await expect(AgyAcpProcess.start(t.opts)).rejects.toThrow(/did not start within/);

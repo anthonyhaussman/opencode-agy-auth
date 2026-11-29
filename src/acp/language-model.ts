@@ -231,6 +231,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
+      const record = await deps.store.get(key);
+      // Resume only a cleanly finished agy session: an interrupted turn may have left partial state.
+      const resumeId =
+        record?.fingerprint === fingerprint && !record.interrupted ? record.agySessionId : undefined;
       const acquired = await waitBounded(
         deps.pool.acquire(key, fingerprint, () => {
           created = true;
@@ -240,6 +244,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             tools: ctx.tools,
             session: this.sessionParams(ctx, ctx.tools),
             auth,
+            ...(resumeId ? { resumeId } : {}),
           });
         }),
         o.abortSignal,
@@ -249,9 +254,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         return;
       }
       const live = acquired.value;
-      const record = await deps.store.get(key);
-      // A new process holds no history: replay everything (unless the config changed, which decideSync reports).
-      const decision = decideSync(created && record?.fingerprint === fingerprint ? undefined : record, o.prompt, fingerprint);
+      // A new process holds no history unless it resumed the stored agy session: replay everything
+      // (unless the config changed, which decideSync reports).
+      const fresh = created && !live.resumed && record?.fingerprint === fingerprint;
+      const decision = decideSync(fresh ? undefined : record, o.prompt, fingerprint);
 
       const previous = live.turn;
       if (previous && (decision.kind !== "continue" || decision.blocks.length > 0)) {
@@ -265,6 +271,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         if (settled.kind === "timeout") {
           // agy ignored session/cancel: drop the process; the next acquire respawns and replays history.
           deps.log("warn", "agy-acp: cancelled agy turn did not settle in time; restarting agy");
+          // The killed turn may have left partial state: do not resume it.
+          await this.markInterrupted(live);
           if (deps.pool.get(key) === live) await deps.pool.release(key);
           else await live.dispose();
           continue;
