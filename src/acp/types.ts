@@ -1,34 +1,15 @@
-import type { OpencodeClient, Auth } from '@opencode-ai/sdk';
-import type { Provider as ProviderV1 } from '@opencode-ai/sdk';
-import type { Model as ModelV2 } from '@opencode-ai/sdk/v2';
-import type { Config as PluginConfig } from '@opencode-ai/plugin';
+// OpenCode v2 plugin contracts used by the google-agy-acp provider. They are
+// declared here so the package has no runtime or type dependency on
+// @opencode-ai/plugin or @opencode-ai/sdk.
 
-export type OAuthAuthDetails = Extract<Auth, { type: 'oauth' }>;
-export type AuthDetails = Auth;
-export type GetAuth = () => Promise<AuthDetails>;
-
-export type Provider = ProviderV1;
-export type ProviderModel = ModelV2;
-
-export type Config = PluginConfig;
-
-export type PluginClient = OpencodeClient;
-
-export interface RefreshParts {
-  refreshToken: string;
-  projectId?: string;
-  managedProjectId?: string;
+/** The part of the OpenCode client the provider uses: TUI toasts. */
+export interface PluginClient {
+  tui?: {
+    showToast?: (input: {
+      body: { title?: string; message: string; variant: "info" | "success" | "warning" | "error"; duration?: number };
+    }) => unknown;
+  };
 }
-
-export interface ProjectContextResult {
-  auth: OAuthAuthDetails;
-  effectiveProjectId: string;
-}
-
-// Export V2 types explicitly for use in provider hooks
-export type { Provider as ProviderV2, Model as ModelV2 } from '@opencode-ai/sdk/v2';
-
-// OpenCode v2 Plugin Contracts (without taking @opencode/plugin runtime dependency)
 
 export interface OpenCodeV2TransformRegistry<T = any> {
   transform: (fn: (target: T) => Promise<void> | void) => void;
@@ -47,7 +28,7 @@ export interface ModelRequestEvent {
 
 export interface OpenCodeV2SessionHook {
   (
-    name: 'model.request',
+    name: "model.request",
     handler: (ev: ModelRequestEvent) => void | Promise<void>,
     options?: { providerID?: string },
   ): unknown;
@@ -69,7 +50,7 @@ export interface OpenCodeV2PluginLocation {
 
 /** OpenCode 2.3 connection status: only `needs_auth` exists; `undefined` clears it. */
 export interface OpenCodeV2ConnectionStatus {
-  status: 'needs_auth';
+  status: "needs_auth";
   message: string;
   url?: string;
 }
@@ -95,23 +76,20 @@ export interface OpenCodeV2PluginContext {
   session: OpenCodeV2SessionRegistry;
   aisdk?: {
     hook: (
-      name: 'sdk' | 'language',
+      name: "sdk" | "language",
       handler: (event: any) => Promise<void> | void,
     ) => Promise<{ dispose(): void } | void> | void;
   };
-  integration?: (OpenCodeV2TransformRegistry | {
-    transform?: (transformer: (editor: any) => void) => void;
-  }) & { connection?: OpenCodeV2IntegrationConnection };
+  integration?: (
+    | OpenCodeV2TransformRegistry
+    | {
+        transform?: (transformer: (editor: any) => void) => void;
+      }
+  ) & { connection?: OpenCodeV2IntegrationConnection };
   location: OpenCodeV2PluginLocation;
 }
 
 export interface OpenCodeV2PluginDefinition {
   id: string;
   setup: (ctx: OpenCodeV2PluginContext) => Promise<void> | void;
-}
-
-export function defineOpenCodeV2Plugin(
-  def: OpenCodeV2PluginDefinition,
-): OpenCodeV2PluginDefinition {
-  return def;
 }

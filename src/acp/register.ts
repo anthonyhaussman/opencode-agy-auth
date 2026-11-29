@@ -1,5 +1,5 @@
-import type { OpenCodeV2PluginContext, PluginClient } from "../plugin/types";
-import { emitAgyAcpTosWarning } from "../plugin/tos-warning";
+import type { OpenCodeV2PluginContext, PluginClient } from "./types";
+import { emitAgyAcpTosWarning } from "./tos-warning";
 import { createAgyPluginInstaller } from "./agy-plugin";
 import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID, KIND_HEADER, MODELS_STARTUP_WAIT_MS, SESSION_HEADER } from "./constants";

@@ -13,7 +13,7 @@ import { placeholderPackage } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool } from "../../src/acp/process";
 import { SessionStore } from "../../src/acp/session-sync";
-import { resetAgyTosWarningForTesting } from "../../src/plugin/tos-warning";
+import { resetAgyTosWarningForTesting } from "../../src/acp/tos-warning";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const fakeAgent = path.resolve(here, "../fixtures/fake-acp-agent.mjs");
