@@ -29,6 +29,31 @@ const bridgeCall = (id = "t1"): AcpSessionUpdate => ({
   },
 });
 
+describe("agy 429 chat text", () => {
+  const RETRY = "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
+  const FINAL = "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
+
+  it("drops retry lines and keeps text that follows", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg(RETRY)).parts).toEqual([]);
+    const parts = m.map(msg("Hello")).parts;
+    expect(parts.map((p) => p.type)).toEqual(["text-start", "text-delta"]);
+    expect(m.rateLimit).toBeUndefined();
+  });
+
+  it("records the final give-up line instead of emitting it", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg(FINAL)).parts).toEqual([]);
+    expect(m.rateLimit).toBe("RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).");
+  });
+
+  it("leaves ordinary text mentioning 429 alone", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg("HTTP 429 means too many requests")).parts).toHaveLength(2);
+    expect(m.rateLimit).toBeUndefined();
+  });
+});
+
 describe("text and reasoning blocks", () => {
   it("groups consecutive chunks and closes on flush", () => {
     const m = new StreamMapper();

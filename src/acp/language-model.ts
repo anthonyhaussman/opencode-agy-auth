@@ -400,6 +400,17 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       out.error(error);
       return undefined;
     }
+    const limit = turn.mapper.rateLimit;
+    if (limit !== undefined) {
+      await this.markInterrupted(live);
+      out.error(
+        new AgyAcpError(
+          "rate_limited",
+          `agy reported ${limit} agy already retried; wait for the quota to reset or switch model.`,
+        ),
+      );
+      return undefined;
+    }
     return turn.settled!.result!;
   }
 
