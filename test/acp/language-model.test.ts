@@ -208,6 +208,30 @@ describe("AgyAcpLanguageModel", () => {
     expect(record!.messageHashes).toHaveLength(1);
   });
 
+  it("reports agy context use on tool-call steps from usage_update", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [
+          {
+            method: "session/update",
+            params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 4321, size: 1048576 } },
+          },
+        ],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        reply: END,
+      },
+    ]);
+    const parts = await run(h, opts([user("read a")], { tools: [READ_TOOL] }));
+    const f = finishOf(parts);
+    expect(f.finishReason.unified).toBe("tool-calls");
+    expect(f.usage.inputTokens.total).toBe(4321);
+    expect(f.usage.outputTokens.total).toBeUndefined();
+  });
+
   it("bridge_tool_round_trip", async () => {
     const h = harness([
       INIT,

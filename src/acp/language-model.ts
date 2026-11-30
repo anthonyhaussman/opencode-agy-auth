@@ -366,7 +366,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (outcome.kind === "detached") return undefined;
     if (outcome.kind === "tool-calls") {
       await this.writeRecord(live, o);
-      out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage: mapUsage() });
+      // agy reports prompt usage only at the end of the turn; usage_update gives the context in use so far.
+      const usage = mapUsage(turn.contextUsed !== undefined ? { inputTokens: turn.contextUsed } : undefined);
+      out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
       return undefined;
     }
     turn.detachAbort?.();
