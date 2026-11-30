@@ -341,6 +341,39 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(false);
   });
 
+  it("late tool-result images reach agy as image blocks", async () => {
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        { expect: "session/prompt", callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" }, reply: END },
+        { expect: "session/prompt", reply: END },
+      ],
+      { deps: { softTimeoutMs: 20 } },
+    );
+    const history = [user("read a")];
+    await run(h, opts(history, { tools: [READ_TOOL] }));
+    await waitFor(() => bridgeTexts(h)[0] === STILL_RUNNING_TEXT);
+    const imageResult: LanguageModelV3Message = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "t1",
+          toolName: "read",
+          output: { type: "content", value: [{ type: "text", text: "pic" }, { type: "image-data", data: "AAA", mediaType: "image/png" }] },
+        },
+      ],
+    };
+    await run(h, opts([...history, assistantCall("t1", { path: "a" }), imageResult], { tools: [READ_TOOL] }));
+    const blocks = h.recv("session/prompt")[1]!.message.params.prompt;
+    expect(blocks.slice(0, 2)).toEqual([
+      { type: "text", text: '<tool-result id="t1">\npic\n</tool-result>' },
+      { type: "image", data: "AAA", mimeType: "image/png" },
+    ]);
+  });
+
   it("bridge_not_connected_is_error", async () => {
     const h = harness([INIT, AUTH, NEW], { env: { FAKE_ACP_SKIP_BRIDGE: "1" }, deps: { bridgeConnectTimeoutMs: 50 } });
     const parts = await run(h, opts([user("hi")], { tools: [READ_TOOL] }));

@@ -210,6 +210,32 @@ describe("decideSync", () => {
     ]);
   });
 
+  it("keeps tool-result images and notes other attachments", () => {
+    const hist = [user("a")];
+    const out = {
+      type: "content",
+      value: [
+        { type: "text", text: "shot" },
+        { type: "image-data", data: "AAA", mediaType: "image/png" },
+        { type: "media", data: "BBB", mediaType: "image/jpeg" },
+        { type: "file-data", data: "CCC", mediaType: "image/webp" },
+        { type: "file-data", data: "DDD", mediaType: "application/pdf", filename: "spec.pdf" },
+        { type: "media", data: "EEE", mediaType: "audio/wav" },
+        { type: "image-url", url: "https://x/y.png" },
+      ],
+    };
+    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", out)], "fp") as any;
+    expect(d.toolResults[0].outcome).toEqual({
+      text: "shot\n[file omitted: spec.pdf]\n[file omitted: audio/wav]\n[image url: https://x/y.png]",
+      isError: false,
+      images: [
+        { data: "AAA", mimeType: "image/png" },
+        { data: "BBB", mimeType: "image/jpeg" },
+        { data: "CCC", mimeType: "image/webp" },
+      ],
+    });
+  });
+
   it("interrupted yields catch-up with checkpoint after prefix", () => {
     const hist = [user("a")];
     const d = decideSync(rec(hist, { interrupted: true }), [sys, ...hist, asst("partial"), user("n")], "fp");

@@ -114,6 +114,17 @@ describe("McpBridge", () => {
     expect(pending.size).toBe(0);
   });
 
+  it("returns tool-result images as MCP image content", async () => {
+    const { pending, client } = await setup();
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
+    pending.resolve("t1", { text: "shot", isError: false, images: [{ data: "AAA", mimeType: "image/png" }] });
+    const r = await client.callTool({ name: "read", arguments: { path: "a" } });
+    expect(r.content).toEqual([
+      { type: "text", text: "shot" },
+      { type: "image", data: "AAA", mimeType: "image/png" },
+    ]);
+  });
+
   it("error_outcome", async () => {
     const { pending, client } = await setup();
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });

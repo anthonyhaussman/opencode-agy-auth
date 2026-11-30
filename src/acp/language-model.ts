@@ -110,10 +110,13 @@ function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
 }
 
 function lateBlocks(late: Array<{ callId: string; outcome: ToolOutcome }>): AcpContentBlock[] {
-  return late.map(({ callId, outcome }) => ({
-    type: "text",
-    text: `<tool-result id="${callId}"${outcome.isError ? ' error="true"' : ""}>\n${outcome.text}\n</tool-result>`,
-  }));
+  return late.flatMap(({ callId, outcome }): AcpContentBlock[] => [
+    {
+      type: "text",
+      text: `<tool-result id="${callId}"${outcome.isError ? ' error="true"' : ""}>\n${outcome.text}\n</tool-result>`,
+    },
+    ...(outcome.images ?? []).map((i): AcpContentBlock => ({ type: "image", data: i.data, mimeType: i.mimeType })),
+  ]);
 }
 
 export class AgyAcpLanguageModel implements LanguageModelV3 {

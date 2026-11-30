@@ -22,7 +22,9 @@ export interface BridgeCall {
   input: unknown;
 }
 
-export type ToolOutcome = { text: string; isError: boolean };
+export type ToolImage = { data: string; mimeType: string };
+/** An OpenCode tool result as agy sees it: text plus optional base64 images. */
+export type ToolOutcome = { text: string; isError: boolean; images?: ToolImage[] };
 
 const TOOL_SUMMARY_KEY = "toolSummary";
 
@@ -251,7 +253,10 @@ export class McpBridge {
         }
         const outcome = await pending.claim(name, input);
         return {
-          content: [{ type: "text" as const, text: outcome.text }],
+          content: [
+            { type: "text" as const, text: outcome.text },
+            ...(outcome.images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType })),
+          ],
           ...(outcome.isError ? { isError: true } : {}),
         };
       });
