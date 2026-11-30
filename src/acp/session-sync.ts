@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { agyAcpDataDir } from "./constants";
-import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
+import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock } from "./process";
 
 export interface SessionRecord {
@@ -184,13 +184,24 @@ function toOutcome(output: any): ToolOutcome {
     case "execution-denied":
       return { text: output.reason ?? "Execution denied", isError: true };
     default:
-      return {
-        text: (output.value as Part[])
-          .map((i) => (i.type === "text" ? i.text : `[${i.type}]`))
-          .join("\n"),
-        isError: false,
-      };
+      return contentOutcome(output.value as Part[]);
   }
+}
+
+/** Keeps inline images for agy; other attachments become short text notes. */
+function contentOutcome(parts: Part[]): ToolOutcome {
+  const lines: string[] = [];
+  const images: ToolImage[] = [];
+  for (const p of parts) {
+    const inline = p.type === "image-data" || p.type === "media" || p.type === "file-data";
+    if (p.type === "text") lines.push(p.text);
+    else if (inline && typeof p.mediaType === "string" && p.mediaType.startsWith("image/"))
+      images.push({ data: String(p.data), mimeType: p.mediaType });
+    else if (inline) lines.push(fileNote(p));
+    else if (p.type === "image-url") lines.push(`[image url: ${p.url}]`);
+    else lines.push(`[${p.type}]`);
+  }
+  return { text: lines.join("\n"), isError: false, ...(images.length ? { images } : {}) };
 }
 
 export function renderCheckpoint(messages: LanguageModelV3Message[]): string {
