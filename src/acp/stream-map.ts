@@ -67,16 +67,30 @@ function resultText(tc: AcpToolCall): string {
   return "";
 }
 
+const AGY_RETRY_LINE = /^\s*⚠ API error \(attempt \d+\): RESOURCE_EXHAUSTED \(code 429\)[^\n]*\s*$/;
+const AGY_RATE_LIMIT_LINE = /^\s*⚠ (RESOURCE_EXHAUSTED \(code 429\)[^\n]*?)\s*$/;
+
 export class StreamMapper {
   private open?: { kind: "text" | "reasoning"; id: string };
   private counter = 0;
   private readonly seen = new Set<string>();
   private readonly providerCalls = new Map<string, string>();
+  /** agy's final 429 message, set when agy gave up retrying a rate-limited request. */
+  rateLimit?: string;
 
   map(update: AcpSessionUpdate): MappedEvent {
     switch (update.sessionUpdate) {
-      case "agent_message_chunk":
+      case "agent_message_chunk": {
+        // agy reports quota errors as chat text: drop its retry notices, keep the final one as an error.
+        const text = update.content?.type === "text" ? update.content.text : undefined;
+        if (text !== undefined && AGY_RETRY_LINE.test(text)) return { parts: [] };
+        const final = text === undefined ? null : AGY_RATE_LIMIT_LINE.exec(text);
+        if (final) {
+          this.rateLimit = final[1];
+          return { parts: [] };
+        }
         return { parts: this.chunk("text", update.content) };
+      }
       case "agent_thought_chunk":
         return { parts: this.chunk("reasoning", update.content) };
       case "tool_call":

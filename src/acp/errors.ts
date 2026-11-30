@@ -9,6 +9,7 @@ export type AgyErrorCode =
   | "plugin_install"
   | "bridge_unreachable"
   | "crash"
+  | "rate_limited"
   | "other";
 
 export const BRIDGE_NOT_CONNECTED_TEXT =

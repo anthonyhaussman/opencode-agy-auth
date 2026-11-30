@@ -352,6 +352,20 @@ describe("AgyAcpLanguageModel", () => {
     await waitFor(() => h.entries().length > 0);
   });
 
+  it("reports agy's 429 give-up text as one rate_limited error", async () => {
+    const retry = "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
+    const final = "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk(retry), chunk(final)], reply: END }]);
+    const parts = await run(h, opts([user("hi")]));
+    const errors = errorsOf(parts);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.code).toBe("rate_limited");
+    expect(errors[0].error.message).toContain("RESOURCE_EXHAUSTED (code 429)");
+    expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
+    expect(finishOf(parts)).toBeUndefined();
+    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+  });
+
   it("plugin_install_failure_is_error", async () => {
     const h = harness([INIT, AUTH, NEW], {
       deps: { ensurePlugin: vi.fn(async () => Promise.reject(new Error("install failed"))) },
