@@ -78,6 +78,8 @@ export class LiveTurn {
   done: Promise<void> = Promise.resolve();
   detachAbort?: () => void;
   interruptWrite?: Promise<void>;
+  /** Latest context use agy reported through `usage_update` (tokens). */
+  contextUsed?: number;
 
   setAbortSignal(signal: AbortSignal | undefined, onAbort: (reason: unknown) => void): void {
     this.detachAbort?.();
@@ -243,6 +245,7 @@ export class LiveSession implements PoolEntry {
         const merged = { ...this.toolCalls.get(u.toolCallId), ...definedOnly(u as AcpToolCall) } as AcpToolCall;
         this.toolCalls.set(u.toolCallId, merged);
       }
+      if (u.sessionUpdate === "usage_update" && typeof u.used === "number") turn.contextUsed = u.used;
       const ev = turn.mapper.map(u);
       if (ev.bridgeCall) {
         this.pending.expect(ev.bridgeCall);
