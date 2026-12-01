@@ -35,9 +35,7 @@ export const AGY_API_KEY_ENV = "GEMINI_API_KEY";
 export const AGY_API_KEY_OVERRIDE_ENV = "GOOGLE_API_KEY";
 export const AGY_ADC_ENV = "AGY_ADC_AUTH";
 
-export const THOUGHT_LEVEL_CONFIG_ID = "thought_level";
 export const MODE_CONFIG_ID = "mode";
-export type AgyTier = "low" | "medium" | "high";
 
 export const STILL_RUNNING_TEXT =
   "Still running in OpenCode (waiting on execution or user permission); the result will be sent with the next message.";

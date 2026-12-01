@@ -200,17 +200,15 @@ describe("AgyAcpProcess", () => {
       },
       { expect: "session/set_model", reply: {} },
       { expect: "session/set_config_option", reply: {} },
-      { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6", tier: "low" });
+    await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" });
     const methods = t
       .entries()
       .filter((e) => e.kind === "recv" && e.message.method?.startsWith("session/") && e.message.method !== "session/new")
       .map((e) => [e.message.method, e.message.params]);
     expect(methods).toEqual([
       ["session/set_model", { sessionId: "s1", modelId: "claude-sonnet-4-6" }],
-      ["session/set_config_option", { sessionId: "s1", configId: "thought_level", value: "low" }],
       ["session/set_config_option", { sessionId: "s1", configId: "mode", value: "default" }],
     ]);
   });
@@ -255,10 +253,9 @@ describe("AgyAcpProcess", () => {
       },
       { expect: "session/set_model", reply: {} },
       { expect: "session/set_config_option", reply: {} },
-      { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    const res = await p.resumeSession("old-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2", tier: "high" });
+    const res = await p.resumeSession("old-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" });
     const sent = t.recv("session/resume")[0].message.params;
     expect(sent).toEqual({
       sessionId: "old-1",
@@ -268,10 +265,7 @@ describe("AgyAcpProcess", () => {
     });
     expect(res).toEqual({ sessionId: "old-1", models: [{ modelId: "m1" }], currentModelId: "m1" });
     expect(t.recv("session/set_model")[0].message.params).toEqual({ sessionId: "old-1", modelId: "m2" });
-    expect(t.recv("session/set_config_option").map((e) => e.message.params.configId)).toEqual([
-      "thought_level",
-      "mode",
-    ]);
+    expect(t.recv("session/set_config_option").map((e) => e.message.params.configId)).toEqual(["mode"]);
   });
 
   it("rejects when agy cannot resume the session", async () => {

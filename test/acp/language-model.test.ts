@@ -624,7 +624,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("authenticate")[0].message.params).toEqual({ methodId: "gemini-api-key" });
   });
 
-  it("model_and_tier", async () => {
+  it("selects the model and ignores a tier option", async () => {
     const onModels = vi.fn();
     const h = harness(
       [
@@ -632,25 +632,14 @@ describe("AgyAcpLanguageModel", () => {
         AUTH,
         NEW,
         { expect: "session/set_model", reply: {} },
-        { expect: "session/set_config_option", reply: {} },
         { expect: "session/prompt", reply: END },
       ],
       { modelId: "claude-sonnet-4-6", deps: { onModels } },
     );
     await run(h, opts([user("hi")], { providerOptions: { "google-agy-acp": { tier: "low" } } }));
     expect(h.recv("session/set_model")[0].message.params).toEqual({ sessionId: "s1", modelId: "claude-sonnet-4-6" });
-    expect(h.recv("session/set_config_option")[0].message.params).toEqual({
-      sessionId: "s1",
-      configId: "thought_level",
-      value: "low",
-    });
-    expect(onModels).toHaveBeenCalledWith(MODELS);
-  });
-
-  it("ignores an invalid tier", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
-    await run(h, opts([user("hi")], { providerOptions: { "google-agy-acp": { tier: "ultra" } } }));
     expect(h.recv("session/set_config_option")).toHaveLength(0);
+    expect(onModels).toHaveBeenCalledWith(MODELS);
   });
 
   it("no_session_header_uses_throwaway", async () => {

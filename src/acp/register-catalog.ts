@@ -1,9 +1,8 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { AGY_ACP_PROVIDER_ID, type AgyTier } from "./constants";
+import { AGY_ACP_PROVIDER_ID } from "./constants";
 import type { AcpModelInfo } from "./process";
 
-const TIERS: readonly AgyTier[] = ["low", "medium", "high"];
 
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
 
@@ -74,9 +73,9 @@ export function applyProviderRecord(p: any, pkg: string): void {
 }
 
 /**
- * Mutates an OpenCode model record. Variant `settings` become AI SDK
- * `providerOptions`, so `providerOptions["google-agy-acp"].tier` reaches the
- * language model. Cost is zero: agy bills the Google account, not OpenCode.
+ * Mutates an OpenCode model record. No variants: agy model ids already carry the
+ * thinking level (`gemini-4-neon-low`), and selecting one sets agy's
+ * `thought_level`. Cost is zero: agy bills the Google account, not OpenCode.
  */
 export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.id = model.modelId;
@@ -87,7 +86,7 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.capabilities = { tools: true, input: ["text", "image"], output: ["text"] };
   m.limit = { context: 1_048_576, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
-  m.variants = TIERS.map((tier) => ({ id: tier, settings: { [AGY_ACP_PROVIDER_ID]: { tier } } }));
+  m.variants = [];
   m.status = "active";
   m.enabled = true;
 }

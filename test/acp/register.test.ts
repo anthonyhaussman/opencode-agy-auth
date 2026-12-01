@@ -499,8 +499,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     ]);
     for (const m of rec.models.values()) {
       expect(m.providerID).toBe(AGY_ACP_PROVIDER_ID);
-      expect(m.variants.map((v: any) => v.id)).toEqual(["low", "medium", "high"]);
-      for (const v of m.variants) expect(v.settings[AGY_ACP_PROVIDER_ID].tier).toBe(v.id);
+      expect(m.variants).toEqual([]);
       expect(m.cost.length).toBeGreaterThan(0);
       for (const c of m.cost) expect([c.input, c.output]).toEqual([0, 0]);
     }
