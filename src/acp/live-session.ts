@@ -18,7 +18,7 @@ import {
   type PromptResult,
 } from "./process";
 import type { SessionRecord, SessionStore } from "./session-sync";
-import { StreamMapper } from "./stream-map";
+import { StreamMapper, classifyToolCall } from "./stream-map";
 
 /** One resolved credential for a call. `identity` is non-secret (never the raw key). */
 export interface AgyAuth {
@@ -221,10 +221,11 @@ export class LiveSession implements PoolEntry {
     const id = req.toolCall?.toolCallId;
     const toolCall = { ...this.toolCalls.get(id), ...definedOnly(req.toolCall) } as AcpToolCall;
     const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed) {
+    if (allowed && classifyToolCall(toolCall).kind === "bridge") {
+      // Bridge calls wait on OpenCode; allowed built-ins (read_file) run inside agy.
       this.turn?.parked.add(id);
       this.turn?.signal.fire();
-    } else {
+    } else if (!allowed) {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id})`);
     }
     return response;
