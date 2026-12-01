@@ -9,8 +9,19 @@ const BRIDGE_SERVER_NAME = "opencode-bridge_bridge";
 const ALLOWED_BUILTINS = new Set(["read_file", "list_resources", "read_resource", "manage_task"]);
 const ENV_KEYS = ["AGY_ACP_BRIDGE_URL", "AGY_ACP_BRIDGE_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"];
 
-const scenario = process.env.FAKE_ACP_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_ACP_SCENARIO, "utf8")) : [];
 const logPath = process.env.FAKE_ACP_LOG;
+const rawScenario = process.env.FAKE_ACP_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_ACP_SCENARIO, "utf8")) : [];
+// `{ runs: [steps, steps, ...] }` gives each successive agent process its own steps.
+const priorStarts = (() => {
+  try {
+    return readFileSync(logPath, "utf8")
+      .split("\n")
+      .filter((l) => l.includes('"kind":"start"')).length;
+  } catch {
+    return 0;
+  }
+})();
+const scenario = Array.isArray(rawScenario) ? rawScenario : (rawScenario.runs[priorStarts] ?? []);
 
 function log(entry) {
   if (logPath) appendFileSync(logPath, `${JSON.stringify(entry)}\n`);

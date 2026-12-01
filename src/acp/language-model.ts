@@ -28,6 +28,9 @@ type StepOutcome =
   | { kind: "aborted" }
   | { kind: "detached" };
 
+/** `"empty"`: agy ended the turn with thinking only and the caller asked to retry. */
+type StepResult = "empty" | undefined;
+
 const UNSUPPORTED_SETTINGS = [
   "maxOutputTokens",
   "temperature",
@@ -74,8 +77,13 @@ export const SIDE_CALL_SYSTEM_TEXT =
   "This request has no tools: do not call tools, look up tool schemas or read files. " +
   "Reply with text only, in exactly the format the instructions above ask for.";
 
+/** Shown when agy ends a turn with thinking only: no answer text and no tool call. */
+export const EMPTY_REPLY_TEXT =
+  "agy ended the turn without an answer (thinking only, no text or tool call). Retry the request.";
+
 interface CallContext {
   key: string | undefined;
+  kind: string | undefined;
   system: string;
   tools: BridgeToolDef[];
 }
@@ -107,7 +115,7 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
   // they never touch the stored conversation of the primary session.
   const kind = headerValue(o.headers, KIND_HEADER);
   const key = kind && kind !== "primary" ? undefined : headerValue(o.headers, SESSION_HEADER);
-  return { warnings, ctx: { key, system, tools } };
+  return { warnings, ctx: { key, kind, system, tools } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -304,21 +312,33 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     // Advertise a full tool list: agy rewrites one shared schema cache per bridge on
     // every tools/list, so an empty list here would wipe the main session's schemas.
     const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
-    const sideCallSystem = [ctx.system, SIDE_CALL_SYSTEM_TEXT].filter(Boolean).join("\n\n");
-    const live = await LiveSession.create(this.deps, {
-      key: undefined,
-      fingerprint: "",
-      tools,
-      sideCall: true,
-      session: this.sessionParams({ ...ctx, system: sideCallSystem }, []),
-      auth,
-    });
-    try {
-      await this.step(o, live, decideSync(undefined, o.prompt, "").blocks, out);
-    } finally {
-      live.turn?.detachAbort?.();
-      await live.proc.closeSession(live.agySessionId!);
-      await live.dispose();
+    const sideCallSystem = [
+      ctx.system,
+      SIDE_CALL_SYSTEM_TEXT,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    const blocks = decideSync(undefined, o.prompt, "").blocks;
+    // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
+    for (let attempt = 0; ; attempt++) {
+      const live = await LiveSession.create(this.deps, {
+        key: undefined,
+        fingerprint: "",
+        tools,
+        sideCall: true,
+        session: this.sessionParams({ ...ctx, system: sideCallSystem }, []),
+        auth,
+      });
+      let outcome: StepResult;
+      try {
+        outcome = await this.step(o, live, blocks, out, attempt === 0);
+      } finally {
+        live.turn?.detachAbort?.();
+        await live.proc.closeSession(live.agySessionId!);
+        await live.dispose();
+      }
+      if (outcome !== "empty") return;
+      this.deps.log("warn", `agy-acp: agy answered the ${ctx.kind ?? "side"} call with thinking only; retrying once`);
     }
   }
 
@@ -338,7 +358,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   }
 
   /** Drains the open turn (if any), then sends the next prompt when there is something to send. */
-  private async step(o: LanguageModelV3CallOptions, live: LiveSession, decisionBlocks: AcpContentBlock[], out: Out) {
+  private async step(
+    o: LanguageModelV3CallOptions,
+    live: LiveSession,
+    decisionBlocks: AcpContentBlock[],
+    out: Out,
+    retryEmpty = false,
+  ): Promise<StepResult> {
     let last: PromptResult | undefined;
     if (live.turn) {
       const settled = await this.drive(o, live, live.turn, out);
@@ -355,8 +381,15 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       return;
     }
-    const result = await this.drive(o, live, live.startTurn(blocks), out);
+    const turn = live.startTurn(blocks);
+    const result = await this.drive(o, live, turn, out);
     if (!result) return;
+    if (!turn.answered) {
+      await this.markInterrupted(live);
+      if (retryEmpty) return "empty";
+      out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
+      return;
+    }
     await this.writeRecord(live, o);
     out.emit({ type: "finish", finishReason: mapStopReason(result.stopReason), usage: mapUsage(result.usage) });
   }
@@ -435,6 +468,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         const ev = turn.queue.shift()!;
         if (ev.kind === "violation") return { kind: "violation", toolName: ev.toolName };
         out.emit(ev.part);
+        if (ev.part.type === "text-delta" || ev.part.type === "tool-call") turn.answered = true;
         if (ev.bridgeCallId) emitted.push(ev.bridgeCallId);
       }
       if (turn.aborted !== undefined) return { kind: "aborted" };
