@@ -21,13 +21,12 @@ describe("README", () => {
     expect(readme).not.toContain(String.fromCharCode(0x2014));
   });
 
-  it("documents requirements, disclaimer and runtime notes", () => {
+  it("documents requirements and runtime notes", () => {
     for (const needle of [
       "OpenCode >= 2.4.0",
       "tools.opencode.session_move",
       "OPENCODE_AGY_PATH",
       "google-agy-acp",
-      "makes no claim",
       "170 s",
       "5 minutes",
     ]) {

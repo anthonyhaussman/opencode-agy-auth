@@ -13,7 +13,6 @@ import { placeholderPackage } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool } from "../../src/acp/process";
 import { SessionStore } from "../../src/acp/session-sync";
-import { resetAgyTosWarningForTesting } from "../../src/acp/tos-warning";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const fakeAgent = path.resolve(here, "../fixtures/fake-acp-agent.mjs");
@@ -50,7 +49,6 @@ beforeEach(() => {
   dir = mkdtempSync(path.join(os.tmpdir(), "agy-reg-"));
   active = undefined;
   credential = undefined;
-  resetAgyTosWarningForTesting();
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
@@ -837,15 +835,6 @@ describe("registerAgyAcpProvider: status", () => {
     expect(probe).toHaveBeenCalledTimes(2);
     await reg.deps.auth();
     expect(probe).toHaveBeenCalledTimes(2);
-  });
-
-  it("emits the provider ToS warning once per process", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await register(fakeCtx().ctx);
-    await register(fakeCtx().ctx);
-    const acp = warn.mock.calls.filter((c) => String(c[0]).includes("google-agy-acp"));
-    expect(acp).toHaveLength(1);
-    expect(String(acp[0][0])).toMatch(/API key/);
   });
 });
 

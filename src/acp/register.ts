@@ -1,5 +1,4 @@
 import type { OpenCodeV2PluginContext, PluginClient } from "./types";
-import { emitAgyAcpTosWarning } from "./tos-warning";
 import { createAgyPluginInstaller } from "./agy-plugin";
 import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID, KIND_HEADER, MODELS_STARTUP_WAIT_MS, SESSION_HEADER } from "./constants";
@@ -224,7 +223,6 @@ export async function registerAgyAcpProvider(
   // agy runs on this machine; a remote workspace cannot use it.
   if (ctx.location?.workspaceID) return handle;
 
-  emitAgyAcpTosWarning(client);
   if (!reloadCatalog) {
     log("warn", "agy-acp: host cannot reload the catalog; model list changes appear after restart");
   }

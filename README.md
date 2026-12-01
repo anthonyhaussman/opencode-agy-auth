@@ -6,23 +6,6 @@
 [![License](https://img.shields.io/github/license/anthonyhaussman/opencode-agy-auth)](https://github.com/anthonyhaussman/opencode-agy-auth/blob/main/LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/anthonyhaussman/opencode-agy-auth?style=social)](https://github.com/anthonyhaussman/opencode-agy-auth)
 
-> [!WARNING]
-> **Using this plugin can get your Google account disabled.**
->
-> Google's current Antigravity terms prohibit using third-party software, tools, or services (explicitly including OpenCode) to access an Antigravity/Gemini CLI login. Accounts detected doing so are blocked with:
->
-> `This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.`
->
-> A disabled account can only be restored through [Google's appeal form](https://docs.google.com/forms/d/e/1FAIpQLScOJWibQ_-hYuVv63kJTgEqlgAaOwRLGFTbXm-QY1gz8U0CGA/viewform). The plugin prints this warning on every startup.
->
-> Supported alternatives that do not rely on an Antigravity login:
->
-> - The `google-agy-acp` provider of this plugin with the **Gemini API key** or **Vertex** method (see below).
-> - OpenCode's native `google` provider with a Gemini API key (`GOOGLE_GENERATIVE_AI_API_KEY`, from Google AI Studio).
-> - OpenCode's native `google-vertex` provider with your own Google Cloud project.
->
-> Use this plugin at your own risk. The maintainer takes no responsibility for any action Google takes against your account.
-
 An [OpenCode](https://opencode.ai/) plugin for the Antigravity CLI (`agy`). It ships one provider, **`google-agy-acp`**, which drives your local `agy` binary over the Agent Client Protocol (`agy acp`).
 
 ## Installation
@@ -54,10 +37,6 @@ Pick a method when connecting the `google-agy-acp` provider:
 - **Gemini API key** (recommended): stored by OpenCode, passed to agy as `GEMINI_API_KEY` in the child environment.
 - **Vertex AI / Agent Platform** (recommended): uses your Application Default Credentials. Nothing is stored by OpenCode.
 - **Google login (personal or Gemini Enterprise / Workspace)**: you sign in with `agy` itself; the plugin never reads, refreshes or forwards agy's OAuth tokens and never reads the OS keyring.
-
-### Disclaimer
-
-Google's policy names OpenCode as a third-party tool. Using the Google-login method through this plugin may still get your account disabled. This project makes no claim of Terms of Service compliance for any method. The API key and Vertex methods are the recommended ones.
 
 ### What this provider changes on your machine
 
