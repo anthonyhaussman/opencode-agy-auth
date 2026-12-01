@@ -66,6 +66,15 @@ class Out {
   }
 }
 
+/**
+ * Appended to the agy system prompt of side calls (title, summary, compaction).
+ * agy's agent otherwise tends to look up tools instead of answering, and OpenCode
+ * rejects a compaction reply that skips its summary template.
+ */
+export const SIDE_CALL_SYSTEM_TEXT =
+  "This request has no tools: do not call tools, look up tool schemas or read files. " +
+  "Reply with text only, in exactly the format the instructions above ask for.";
+
 interface CallContext {
   key: string | undefined;
   system: string;
@@ -300,12 +309,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     // Advertise a full tool list: agy rewrites one shared schema cache per bridge on
     // every tools/list, so an empty list here would wipe the main session's schemas.
     const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
+    const sideCallSystem = [ctx.system, SIDE_CALL_SYSTEM_TEXT].filter(Boolean).join("\n\n");
     const live = await LiveSession.create(this.deps, {
       key: undefined,
       fingerprint: "",
       tools,
       sideCall: true,
-      session: this.sessionParams(ctx, []),
+      session: this.sessionParams({ ...ctx, system: sideCallSystem }, []),
       auth,
     });
     try {

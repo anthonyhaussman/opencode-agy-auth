@@ -10,7 +10,12 @@ import type {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CANCELLED_TEXT, STILL_RUNNING_TEXT } from "../../src/acp/constants";
 import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
-import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "../../src/acp/language-model";
+import {
+  AgyAcpLanguageModel,
+  SIDE_CALL_SYSTEM_TEXT,
+  type AgyAcpDeps,
+  type LiveSession,
+} from "../../src/acp/language-model";
 import { AgyProcessPool } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
@@ -659,7 +664,9 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
     expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
-    expect(h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append).toBe("Generate a title");
+    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    expect(append.startsWith("Generate a title\n\n")).toBe(true);
+    expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
   });
 
   it("title_kind_uses_throwaway_even_with_session_header", async () => {
