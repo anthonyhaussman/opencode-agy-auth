@@ -21,7 +21,6 @@ The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_
 | `stream-map.ts`, `language-model.ts`, `live-session.ts`, `session-lock.ts`, `session-sync.ts`, `errors.ts` | ACP update to AI SDK stream mapping, language model, history sync, error classification |
 | `register-auth.ts`, `register-catalog.ts`, `sdk-placeholder.ts` | auth methods (Gemini API key and Vertex recommended; Google login is external, the plugin never reads agy tokens or the OS keyring), model catalog |
 | `debug.ts` | opt-in `AGY_ACP_DEBUG` log |
-| `tos-warning.ts` | one-time Terms of Service warning |
 
 Spike evidence behind these choices: `docs/acp-spike-findings.md`.
 
