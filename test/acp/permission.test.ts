@@ -78,6 +78,16 @@ describe("decidePermission", () => {
       expect(decidePermission(read({ path: inside }), env).allowed).toBe(true);
     });
 
+    it("allows saved shell output files", () => {
+      const shellDir = path.join(data, "opencode", "shell", "189d24e8");
+      mkdirSync(shellDir, { recursive: true });
+      const out = path.join(shellDir, "sh_1.out");
+      writeFileSync(out, "1\n2\n");
+      expect(decidePermission(read({ Path: out }), env).allowed).toBe(true);
+      expect(decidePermission(read({ Path: path.join(data, "opencode", "shell") }), env).allowed).toBe(false);
+      expect(decidePermission(read({ Path: path.join(data, "opencode", "auth.json") }), env).allowed).toBe(false);
+    });
+
     it("rejects files outside it, escapes and symlinks out", () => {
       expect(decidePermission(read({ Path: outside }), env).allowed).toBe(false);
       expect(decidePermission(read({ Path: path.join(outDir, "..", "..", "secret.txt") }), env).allowed).toBe(false);
