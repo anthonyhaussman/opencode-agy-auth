@@ -235,6 +235,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const { deps } = this;
     const auth = await deps.auth();
     const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId, ctx.tier);
+    if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
@@ -296,10 +297,14 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
 
   private async runThrowaway(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
     const auth = await this.deps.auth();
+    // Advertise a full tool list: agy rewrites one shared schema cache per bridge on
+    // every tools/list, so an empty list here would wipe the main session's schemas.
+    const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
     const live = await LiveSession.create(this.deps, {
       key: undefined,
       fingerprint: "",
-      tools: [],
+      tools,
+      sideCall: true,
       session: this.sessionParams(ctx, []),
       auth,
     });

@@ -48,6 +48,11 @@ export interface AgyAcpDeps {
   cancelSettleTimeoutMs?: number;
   /** agy idle-kill delay (tests); defaults to IDLE_TIMEOUT_MS. */
   idleTimeoutMs?: number;
+  /**
+   * Last non-empty tool list of a primary call. Side calls advertise it so their
+   * agy process does not rewrite agy's shared bridge schema cache with fewer tools.
+   */
+  lastTools?: BridgeToolDef[];
 }
 
 export type TurnEvent =
@@ -95,6 +100,8 @@ export interface LiveSessionConfig {
   key: string | undefined;
   fingerprint: string;
   tools: BridgeToolDef[];
+  /** Side call: list the tools for agy's schema cache but refuse every call; no bridge wait. */
+  sideCall?: boolean;
   session: NewSessionParams;
   auth: AgyAuth;
   /** agy session id stored for this OpenCode session; resumed instead of opening a new one when set. */
@@ -150,7 +157,12 @@ export class LiveSession implements PoolEntry {
       softTimeoutMs: deps.softTimeoutMs ?? MCP_SOFT_TIMEOUT_MS,
       onClaim: (id) => live?.markClaimed(id),
     });
-    const bridge = await McpBridge.start({ tools: config.tools, pending, log: (m) => deps.log("warn", m) });
+    const bridge = await McpBridge.start({
+      tools: config.tools,
+      pending,
+      log: (m) => deps.log("warn", m),
+      callable: !config.sideCall,
+    });
     let proc: AgyAcpProcess | undefined;
     try {
       proc = await AgyAcpProcess.start({
@@ -169,7 +181,7 @@ export class LiveSession implements PoolEntry {
       const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
-      if (config.tools.length > 0) {
+      if (config.tools.length > 0 && !config.sideCall) {
         const connected = await bridge.waitForClient(deps.bridgeConnectTimeoutMs ?? BRIDGE_CONNECT_TIMEOUT_MS);
         if (!connected) throw new AgyAcpError("bridge_unreachable", BRIDGE_NOT_CONNECTED_TEXT);
       }
@@ -221,8 +233,9 @@ export class LiveSession implements PoolEntry {
     const id = req.toolCall?.toolCallId;
     const toolCall = { ...this.toolCalls.get(id), ...definedOnly(req.toolCall) } as AcpToolCall;
     const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed && classifyToolCall(toolCall).kind === "bridge") {
+    if (allowed && classifyToolCall(toolCall).kind === "bridge" && !this.config.sideCall) {
       // Bridge calls wait on OpenCode; allowed built-ins (read_file) run inside agy.
+      // Side-call bridges refuse calls themselves, so nothing waits on OpenCode.
       this.turn?.parked.add(id);
       this.turn?.signal.fire();
     } else if (!allowed) {
@@ -248,6 +261,11 @@ export class LiveSession implements PoolEntry {
       }
       if (u.sessionUpdate === "usage_update" && typeof u.used === "number") turn.contextUsed = u.used;
       const ev = turn.mapper.map(u);
+      if (ev.bridgeCall && this.config.sideCall) {
+        // Refused by the side-call bridge: never surface it to OpenCode as a tool call.
+        ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
+        ev.bridgeCall = undefined;
+      }
       if (ev.bridgeCall) {
         this.pending.expect(ev.bridgeCall);
         this.callOrder.push(ev.bridgeCall.callId);

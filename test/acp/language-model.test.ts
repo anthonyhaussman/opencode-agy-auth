@@ -655,7 +655,7 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([system("Generate a title"), user("hello")], { tools: [READ_TOOL] }, ""));
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
-    expect(h.bridge("tools/list")[0].response.result.tools).toEqual([]);
+    expect(h.bridge("tools/list")[0].response.result.tools.map((t: any) => t.name)).toEqual(["read"]);
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
     expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
@@ -675,10 +675,50 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
-    expect(h.bridge("tools/list")[0].response.result.tools).toEqual([]);
+    expect(h.bridge("tools/list")[0].response.result.tools.map((t: any) => t.name)).toEqual(["read"]);
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
     expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
+  });
+
+  it("side calls advertise the request tools but refuse to run them", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notify: [chunk("Title")],
+        reply: END,
+      },
+      CLOSE,
+    ]);
+    const parts = await run(
+      h,
+      opts([system("Generate a title"), user("hello")], {
+        tools: [READ_TOOL],
+        headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": "title" },
+      }),
+    );
+    expect(errorsOf(parts)).toHaveLength(0);
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    expect(h.bridge("tools/list")[0].response.result.tools.map((t: any) => t.name)).toEqual(["read"]);
+    expect(h.bridge("tools/call")[0].response.result.isError).toBe(true);
+    expect(bridgeTexts(h)[0]).toContain("not available");
+  });
+
+  it("side calls without tools advertise the last primary tool list", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE], {
+      deps: { lastTools: [{ name: "read", inputSchema: READ_TOOL.inputSchema }] },
+    });
+    await run(
+      h,
+      opts([system("Generate a title"), user("hello")], {
+        headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": "title" },
+      }),
+    );
+    expect(h.bridge("tools/list")[0].response.result.tools.map((t: any) => t.name)).toEqual(["read"]);
   });
 
   it("primary_kind_keeps_the_session", async () => {
