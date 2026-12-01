@@ -12,6 +12,7 @@ import { CANCELLED_TEXT, STILL_RUNNING_TEXT } from "../../src/acp/constants";
 import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
 import {
   AgyAcpLanguageModel,
+  COMPACTION_SYSTEM_TEXT,
   SIDE_CALL_SYSTEM_TEXT,
   type AgyAcpDeps,
   type LiveSession,
@@ -726,6 +727,26 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(parts)).toBeUndefined();
     expect(h.starts()).toHaveLength(1);
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+  });
+
+  it("puts the summary-only instruction first in compaction side calls", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Goal")], reply: END }, CLOSE], {
+      deps: { bridgeConnectTimeoutMs: 1 },
+    });
+    const parts = await run(h, opts([system("You are an explorer"), user("hello")], SIDE("compaction")));
+    expect(errorsOf(parts)).toHaveLength(0);
+    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    expect(append.startsWith(`${COMPACTION_SYSTEM_TEXT}\n\nYou are an explorer`)).toBe(true);
+    expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
+  });
+
+  it("does not add the compaction instruction to title side calls", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("T")], reply: END }, CLOSE], {
+      deps: { bridgeConnectTimeoutMs: 1 },
+    });
+    await run(h, opts([system("Generate a title"), user("hello")], SIDE("title")));
+    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    expect(append).not.toContain(COMPACTION_SYSTEM_TEXT);
   });
 
   it("side calls advertise the request tools but refuse to run them", async () => {

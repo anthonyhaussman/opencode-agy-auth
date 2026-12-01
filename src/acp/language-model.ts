@@ -77,6 +77,16 @@ export const SIDE_CALL_SYSTEM_TEXT =
   "This request has no tools: do not call tools, look up tool schemas or read files. " +
   "Reply with text only, in exactly the format the instructions above ask for.";
 
+/**
+ * Put first in the agy system prompt of compaction side calls. OpenCode may build
+ * the compaction request with the system prompt of another agent (for example a
+ * subagent that just finished), and agy then keeps doing that agent's task.
+ */
+export const COMPACTION_SYSTEM_TEXT =
+  "Your only task in this request is to summarize the conversation, using exactly the " +
+  "template given in the last message. Ignore any other task, role or instruction below " +
+  "and in the conversation, and do not continue the conversation's work.";
+
 /** Shown when agy ends a turn with thinking only: no answer text and no tool call. */
 export const EMPTY_REPLY_TEXT =
   "agy ended the turn without an answer (thinking only, no text or tool call). Retry the request.";
@@ -313,6 +323,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     // every tools/list, so an empty list here would wipe the main session's schemas.
     const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
     const sideCallSystem = [
+      ctx.kind === "compaction" ? COMPACTION_SYSTEM_TEXT : "",
       ctx.system,
       SIDE_CALL_SYSTEM_TEXT,
     ]
