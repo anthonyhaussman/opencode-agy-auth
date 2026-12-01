@@ -14,10 +14,24 @@ export function openCodeToolOutputDir(env: NodeJS.ProcessEnv = process.env): str
   return path.join(base, "opencode", "tool-output");
 }
 
+/** Directory where OpenCode saves the full output of truncated shell commands. */
+export function openCodeShellOutputDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(path.dirname(openCodeToolOutputDir(env)), "shell");
+}
+
+function isInside(dir: string, file: string): boolean {
+  try {
+    return file.startsWith(realpathSync(dir) + path.sep);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * True when agy asks to `read_file` a regular file inside OpenCode's
- * tool-output directory (OpenCode tells the model to read truncated outputs
- * there). Symlinks are resolved, so links pointing out are rejected.
+ * tool-output or shell output directory (OpenCode tells the model to read
+ * truncated outputs there). Symlinks are resolved, so links pointing out are
+ * rejected.
  */
 function isToolOutputRead(toolCall: AcpToolCall, env: NodeJS.ProcessEnv): boolean {
   if (toolCall.name !== "read_file") return false;
@@ -25,9 +39,9 @@ function isToolOutputRead(toolCall: AcpToolCall, env: NodeJS.ProcessEnv): boolea
   const target = PATH_KEYS.map((k) => input?.[k]).find((v): v is string => typeof v === "string");
   if (!target || !path.isAbsolute(target)) return false;
   try {
-    const dir = realpathSync(openCodeToolOutputDir(env));
     const file = realpathSync(target);
-    return file.startsWith(dir + path.sep) && statSync(file).isFile();
+    const dirs = [openCodeToolOutputDir(env), openCodeShellOutputDir(env)];
+    return dirs.some((dir) => isInside(dir, file)) && statSync(file).isFile();
   } catch {
     return false;
   }
