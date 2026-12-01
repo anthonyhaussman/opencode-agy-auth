@@ -183,6 +183,32 @@ describe("builtins", () => {
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "zz", status: "completed" }).parts).toEqual([]);
   });
 
+  it("closes provider calls agy never finished when the turn ends", () => {
+    const m = new StreamMapper();
+    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "list_resources" });
+    m.map({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed", rawOutput: "ok" });
+    m.map(msg("done"));
+    expect(m.finish()).toEqual([
+      { type: "text-end", id: "text-0" },
+      {
+        type: "tool-result",
+        toolCallId: "b",
+        toolName: "list_resources",
+        result: "agy did not report a result for list_resources",
+        isError: true,
+      },
+    ]);
+    expect(m.finish()).toEqual([]);
+  });
+
+  it("keeps provider calls open on a plain flush", () => {
+    const m = new StreamMapper();
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    expect(m.flush()).toEqual([]);
+    expect((m.finish()[0] as any).toolCallId).toBe("b");
+  });
+
   it("does not duplicate a re-sent builtin tool_call", () => {
     const m = new StreamMapper();
     const tc: AcpSessionUpdate = { sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" };

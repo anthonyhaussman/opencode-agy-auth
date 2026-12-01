@@ -106,6 +106,26 @@ export class StreamMapper {
     return this.close();
   }
 
+  /**
+   * Ends the turn: closes the open text block and gives every provider-executed
+   * call agy never finished an error result, so OpenCode does not report a
+   * missing tool result (agy can drop the update after a denied or aborted call).
+   */
+  finish(): LanguageModelV3StreamPart[] {
+    const parts = this.close();
+    for (const [toolCallId, toolName] of this.providerCalls) {
+      parts.push({
+        type: "tool-result",
+        toolCallId,
+        toolName,
+        result: `agy did not report a result for ${toolName}`,
+        isError: true,
+      });
+    }
+    this.providerCalls.clear();
+    return parts;
+  }
+
   private close(): LanguageModelV3StreamPart[] {
     const open = this.open;
     if (!open) return [];

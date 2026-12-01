@@ -429,11 +429,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       }
       if (turn.aborted !== undefined) return { kind: "aborted" };
       if (emitted.length > 0 && (turn.settled || emitted.every((id) => turn.parked.has(id)))) {
-        out.emit(...turn.mapper.flush());
+        out.emit(...(turn.settled ? turn.mapper.finish() : turn.mapper.flush()));
         return { kind: "tool-calls" };
       }
       if (turn.settled) {
-        out.emit(...turn.mapper.flush());
+        out.emit(...turn.mapper.finish());
         return { kind: "settled" };
       }
       await turn.signal.wait();
