@@ -8,7 +8,7 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER, type AgyTier } from "./constants";
+import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER } from "./constants";
 import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
@@ -28,7 +28,6 @@ type StepOutcome =
   | { kind: "aborted" }
   | { kind: "detached" };
 
-const TIERS: ReadonlySet<string> = new Set(["low", "medium", "high"]);
 const UNSUPPORTED_SETTINGS = [
   "maxOutputTokens",
   "temperature",
@@ -79,7 +78,6 @@ interface CallContext {
   key: string | undefined;
   system: string;
   tools: BridgeToolDef[];
-  tier: AgyTier | undefined;
 }
 
 function headerValue(headers: Record<string, string | undefined> | undefined, name: string): string | undefined {
@@ -105,13 +103,11 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
     .filter((m) => m.role === "system")
     .map((m) => m.content as string)
     .join("\n\n");
-  const rawTier = (o.providerOptions?.[AGY_ACP_PROVIDER_ID] as { tier?: unknown } | undefined)?.tier;
-  const tier = typeof rawTier === "string" && TIERS.has(rawTier) ? (rawTier as AgyTier) : undefined;
   // Side calls (title, summary, compaction...) run in a throwaway agy session so
   // they never touch the stored conversation of the primary session.
   const kind = headerValue(o.headers, KIND_HEADER);
   const key = kind && kind !== "primary" ? undefined : headerValue(o.headers, SESSION_HEADER);
-  return { warnings, ctx: { key, system, tools, tier } };
+  return { warnings, ctx: { key, system, tools } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -207,7 +203,6 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       cwd: this.deps.cwd,
       ...(append ? { systemPromptAppend: append } : {}),
       modelId: this.modelId,
-      ...(ctx.tier ? { tier: ctx.tier } : {}),
     };
   }
 
@@ -243,7 +238,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   private async runLocked(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
     const { deps } = this;
     const auth = await deps.auth();
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId, ctx.tier);
+    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId);
     if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);

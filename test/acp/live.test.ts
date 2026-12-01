@@ -15,7 +15,7 @@ import { SessionStore } from "../../src/acp/session-sync";
  * plugin globally, like a first real turn does.
  */
 const LIVE = process.env.AGY_ACP_LIVE === "1";
-const MODEL = process.env.AGY_ACP_LIVE_MODEL ?? "gemini-3.8-flash-medium";
+const MODEL = process.env.AGY_ACP_LIVE_MODEL ?? "gemini-4-neon-low";
 
 const echoTool = {
   type: "function" as const,
@@ -51,7 +51,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
     if (work) rmSync(work, { recursive: true, force: true });
   });
 
-  async function modelFor(tier?: string) {
+  async function modelFor() {
     let sdkHandler: ((ev: any) => unknown) | undefined;
     const ctx: any = {
       provider: { transform: () => undefined },
@@ -86,7 +86,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
           prompt,
           tools,
           headers: { "x-opencode-session-id": session },
-          ...(tier ? { providerOptions: { [AGY_ACP_PROVIDER_ID]: { tier } } } : {}),
         } as LanguageModelV3CallOptions)
         .then((r: any) => collect(r.stream));
     return call;
@@ -147,11 +146,5 @@ describe.skipIf(!LIVE)("live agy acp", () => {
     );
     expect(succeeded).toEqual([]);
     expect(existsSync(path.join(work, "should-not-exist.txt"))).toBe(false);
-  });
-
-  it("starts with a tier variant", { timeout: 180_000 }, async () => {
-    const call = await modelFor("low");
-    const parts = await call("live-4", [user("Reply with the word pong")]);
-    expect(finishOf(parts)).toBeDefined();
   });
 });

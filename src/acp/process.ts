@@ -10,8 +10,6 @@ import {
   IDLE_TIMEOUT_MS,
   MODE_CONFIG_ID,
   STARTUP_TIMEOUT_MS,
-  THOUGHT_LEVEL_CONFIG_ID,
-  type AgyTier,
 } from "./constants";
 import { createAgyDebugLog } from "./debug";
 import { JsonRpcConnection } from "./rpc";
@@ -70,7 +68,6 @@ export interface NewSessionParams {
   cwd: string;
   systemPromptAppend?: string;
   modelId?: string;
-  tier?: AgyTier;
 }
 
 export interface NewSessionResult {
@@ -318,13 +315,6 @@ export class AgyAcpProcess {
 
     if (p.modelId && p.modelId !== currentModelId) {
       await this.rpc("session/set_model", { sessionId, modelId: p.modelId });
-    }
-    if (p.tier) {
-      await this.rpc("session/set_config_option", {
-        sessionId,
-        configId: THOUGHT_LEVEL_CONFIG_ID,
-        value: p.tier,
-      });
     }
     const configMode = Array.isArray(res.configOptions)
       ? res.configOptions.find((o: any) => o?.id === MODE_CONFIG_ID)?.currentValue
