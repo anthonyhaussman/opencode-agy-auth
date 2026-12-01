@@ -24,6 +24,17 @@ const NEW = {
   reply: { sessionId: "s1", models: { availableModels: [{ modelId: "gemini-3.8-flash-high" }], currentModelId: "gemini-3.8-flash-high" } },
 };
 const END = { stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } };
+/** A prompt step that answers with text (a thinking-only turn is an error). */
+const PROMPT_OK = {
+  expect: "session/prompt",
+  notify: [
+    {
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+    },
+  ],
+  reply: END,
+};
 
 interface Recorder {
   providers: Map<string, any>;
@@ -715,7 +726,7 @@ describe("registerAgyAcpProvider: integration and auth", () => {
   });
 
   it("passes the stored API key to the agy child as GEMINI_API_KEY", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     active = { type: "credential", id: "c1", label: "k", method: "key" };
     credential = { type: "key", key: "AIza-test" };
     const { ctx, rec } = fakeCtx();
@@ -727,7 +738,7 @@ describe("registerAgyAcpProvider: integration and auth", () => {
   });
 
   it("api_key_switch_respawns_process", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     active = { type: "credential", id: "c1", label: "k", method: "key" };
     credential = { type: "key", key: "AIza-first-key" };
     const { ctx, rec } = fakeCtx();
@@ -745,7 +756,7 @@ describe("registerAgyAcpProvider: integration and auth", () => {
   });
 
   it("does not set GEMINI_API_KEY when no key is stored", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     const { ctx, rec } = fakeCtx();
     await register(ctx, { probe: async () => ready(agy.path), env: agy.env });
     await collect((await (await languageModel(rec)).doStream(turn())).stream);
@@ -813,7 +824,7 @@ describe("registerAgyAcpProvider: status", () => {
 
     writeFileSync(
       path.join(dir, "scenario.json"),
-      JSON.stringify([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]),
+      JSON.stringify([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]),
     );
     await collect((await (await languageModel(rec)).doStream(turn("ses-2"))).stream);
     expect(reg.status().status).toBe("ready");
@@ -839,7 +850,7 @@ describe("registerAgyAcpProvider: status", () => {
 
 describe("registerAgyAcpProvider: lazy plugin install", () => {
   it("plugin_install_is_lazy", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     const installer = vi.fn(async () => {});
     const { ctx, rec } = fakeCtx();
     await register(ctx, { probe: async () => ready(agy.path), env: agy.env, installer });

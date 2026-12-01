@@ -40,6 +40,8 @@ const READ_TOOL: LanguageModelV3FunctionTool = {
   inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
 };
 
+/** A prompt step that answers with text (a thinking-only turn is an error). */
+const PROMPT_OK = { expect: "session/prompt", notify: [chunk("ok")], reply: END };
 const user = (text: string): LanguageModelV3Message => ({ role: "user", content: [{ type: "text", text }] });
 const system = (content: string): LanguageModelV3Message => ({ role: "system", content });
 const assistantCall = (id: string, input: unknown, toolName = "read"): LanguageModelV3Message => ({
@@ -353,7 +355,7 @@ describe("AgyAcpLanguageModel", () => {
         AUTH,
         NEW,
         { expect: "session/prompt", callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" }, reply: END },
-        { expect: "session/prompt", reply: END },
+        PROMPT_OK,
       ],
       { deps: { softTimeoutMs: 20 } },
     );
@@ -426,7 +428,7 @@ describe("AgyAcpLanguageModel", () => {
         callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
         reply: { stopReason: "cancelled" },
       },
-      { expect: "session/prompt", reply: END },
+      PROMPT_OK,
     ]);
     const ac = new AbortController();
     const history = [user("read a")];
@@ -613,7 +615,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("api_key_env", async () => {
-    const h = harness([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }], {
+    const h = harness([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK], {
       env: { GOOGLE_API_KEY: "g" },
       deps: { auth: async () => ({ method: "gemini-api-key", apiKey: "k", identity: "key:c1" }) },
     });
@@ -632,7 +634,7 @@ describe("AgyAcpLanguageModel", () => {
         AUTH,
         NEW,
         { expect: "session/set_model", reply: {} },
-        { expect: "session/prompt", reply: END },
+        PROMPT_OK,
       ],
       { modelId: "claude-sonnet-4-6", deps: { onModels } },
     );
@@ -675,6 +677,55 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
     expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
+  });
+
+  const THINK_ONLY = { expect: "session/prompt", notify: [chunk("hmm", "agent_thought_chunk")], reply: END };
+  const SIDE = (kind: string) => ({ headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": kind } });
+  const textOf = (parts: LanguageModelV3StreamPart[]) =>
+    parts
+      .filter((p) => p.type === "text-delta")
+      .map((p: any) => p.delta)
+      .join("");
+
+  it("retries a side call once in a fresh agy session when agy answers with thinking only", async () => {
+    const h = harness(
+      {
+        runs: [
+          [INIT, AUTH, NEW, THINK_ONLY, CLOSE],
+          [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE],
+        ],
+      } as never,
+      { deps: { bridgeConnectTimeoutMs: 1 } },
+    );
+    const parts = await run(h, opts([system("Generate a title"), user("hello")], SIDE("title")));
+    expect(errorsOf(parts)).toHaveLength(0);
+    expect(textOf(parts)).toBe("Title");
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/close")).toHaveLength(2);
+  });
+
+  it("reports an empty reply when a side call answers with thinking only twice", async () => {
+    const h = harness({ runs: [[INIT, AUTH, NEW, THINK_ONLY, CLOSE], [INIT, AUTH, NEW, THINK_ONLY, CLOSE]] } as never, {
+      deps: { bridgeConnectTimeoutMs: 1 },
+    });
+    const parts = await run(h, opts([system("Summarize"), user("hello")], SIDE("compaction")));
+    const errors = errorsOf(parts);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.code).toBe("empty_reply");
+    expect(finishOf(parts)).toBeUndefined();
+    expect(h.starts()).toHaveLength(2);
+  });
+
+  it("reports an empty reply when a primary turn ends with thinking only", async () => {
+    const h = harness([INIT, AUTH, NEW, THINK_ONLY]);
+    const parts = await run(h, opts([user("hello")]));
+    const errors = errorsOf(parts);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.code).toBe("empty_reply");
+    expect(finishOf(parts)).toBeUndefined();
+    expect(h.starts()).toHaveLength(1);
+    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
   });
 
   it("side calls advertise the request tools but refuse to run them", async () => {
@@ -792,7 +843,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("warns about unsupported settings and provider tools", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const parts = await run(
       h,
       opts([user("hi")], {
@@ -827,7 +878,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("finishes without prompting when there is nothing to send", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];
     await run(h, opts(history));
     const parts = await run(h, opts([...history, { role: "assistant", content: [{ type: "text", text: "hello" }] }]));
@@ -838,7 +889,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("does not send an empty checkpoint after an interruption", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];
     await run(h, opts(history));
     const record = (await h.deps.store.get("ses-1"))!;
@@ -849,11 +900,11 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("replaces the live session when the fingerprint changes", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     await run(h, opts([system("v1"), user("hi")]));
     writeFileSync(
       path.join(h.dir, "scenario.json"),
-      JSON.stringify([INIT, AUTH, { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } }, { expect: "session/prompt", reply: END }]),
+      JSON.stringify([INIT, AUTH, { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } }, PROMPT_OK]),
     );
     await run(h, opts([system("v2"), user("hi"), { role: "assistant", content: [{ type: "text", text: "yo" }] }, user("more")]));
     expect(h.starts()).toHaveLength(2);
@@ -868,10 +919,10 @@ describe("AgyAcpLanguageModel", () => {
       INIT,
       AUTH,
       NEW,
-      { expect: "session/prompt", reply: END },
+      PROMPT_OK,
       CLOSE,
       { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
-      { expect: "session/prompt", reply: END },
+      PROMPT_OK,
     ]);
     await run(h, opts([user("first")]));
     await run(h, opts([user("edited"), { role: "assistant", content: [{ type: "text", text: "x" }] }, user("next")]));
@@ -882,13 +933,13 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("resumes the stored agy session when the process died while idle", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];
     await run(h, opts(history));
     const live = h.deps.pool.get("ses-1")!;
     writeFileSync(
       path.join(h.dir, "scenario.json"),
-      JSON.stringify([INIT, AUTH, { expect: "session/resume", reply: { models: NEW.reply.models } }, { expect: "session/prompt", reply: END }]),
+      JSON.stringify([INIT, AUTH, { expect: "session/resume", reply: { models: NEW.reply.models } }, PROMPT_OK]),
     );
     await live.proc.dispose();
     await run(h, opts([...history, { role: "assistant", content: [{ type: "text", text: "a" }] }, user("again")]));
@@ -900,7 +951,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("opens a new session and replays history when resume fails", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }]);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];
     await run(h, opts(history));
     const live = h.deps.pool.get("ses-1")!;
@@ -911,7 +962,7 @@ describe("AgyAcpLanguageModel", () => {
         AUTH,
         { expect: "session/resume", error: { code: -32602, message: "unknown session" } },
         { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
-        { expect: "session/prompt", reply: END },
+        PROMPT_OK,
       ]),
     );
     await live.proc.dispose();
@@ -922,7 +973,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("idle_kill_closes_bridge_and_frees_slot", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }], {
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK], {
       // Long enough that the session is still pooled after run() under coverage load.
       deps: { idleTimeoutMs: 1000, bridgeConnectTimeoutMs: 2000 },
     });
@@ -949,7 +1000,7 @@ describe("AgyAcpLanguageModel", () => {
       AUTH,
       NEW,
       { expect: "session/prompt", callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" }, reply: { stopReason: "cancelled" } },
-      { expect: "session/prompt", reply: END },
+      PROMPT_OK,
     ]);
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
@@ -1072,7 +1123,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
       open = resolve;
     });
     const ensurePlugin = vi.fn(() => gate);
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", reply: END }], { deps: { ensurePlugin } });
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK], { deps: { ensurePlugin } });
     const { stream } = await h.model.doStream(opts([user("a")]));
     await waitFor(() => ensurePlugin.mock.calls.length > 0);
     await stream.cancel();

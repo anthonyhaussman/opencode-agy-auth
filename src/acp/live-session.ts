@@ -83,6 +83,8 @@ export class LiveTurn {
   done: Promise<void> = Promise.resolve();
   detachAbort?: () => void;
   interruptWrite?: Promise<void>;
+  /** True once agy streamed answer text or a tool call (thinking alone does not count). */
+  answered = false;
   /** Latest context use agy reported through `usage_update` (tokens). */
   contextUsed?: number;
 
