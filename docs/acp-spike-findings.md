@@ -348,3 +348,12 @@ Spike: `session/new`, two prompts, kill the `agy acp` process, start a new one, 
 - Both return `sessionId`, `models`, `modes`, `configOptions` and `_meta`, like `session/new`.
 - Google's prompt cache survives the restart: the prompt after `session/resume` reported `cachedReadTokens` 7690 of about 9960 input tokens, the same as a second prompt in the same process (7571). The first prompt of a fresh session reports 0.
 - `usage_update` carries `used` (tokens in the session context) and `size` (1048576 for `gemini-3.8-flash-high`). A prompt's `usage` is a per-prompt total, reported once in the `session/prompt` result.
+
+## Per-step UserInput truncation limit (agy 1.5.21)
+
+Observed via `AGY_ACP_DEBUG=1` on compaction side calls in OpenCode 2.4.3 and verified in the `agy` 1.5.21 binary (`TrajectoryChatConverter.getMaxTokensForStep` -> `truncateStringToTokenLimit` with `EstimateTokenCounter` at `3.0` bytes/token):
+
+- `agy` caps each `UserInput` step at `64,000` estimated tokens (`192,000` UTF-8 bytes including `agy`'s ~419 B `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` wrapper) and silently tail-truncates overflow to `191,581` bytes followed by `<truncated N bytes>`.
+- Across independent runs (390 KB, 605 KB, and 642 KB prompts; system prompts from 17 KB to 134 KB), the kept user payload was identically `191,581` bytes regardless of total prompt size.
+- When `decideSync()` emits an unbounded `<conversation-checkpoint>` followed by a trailing user block (such as OpenCode's compaction `<template>`), tail-truncation cuts off recent history and drops the trailing block completely.
+- Mitigation: `session-sync.ts` budgets single-step prompts under `MAX_PROMPT_BYTES` (`160,000` UTF-8 bytes, ~32 KB headroom), reserving trailing user blocks first and progressively shrinking `<conversation-checkpoint>` oldest-first (tool outputs -> oversized tool-call inputs -> older reasoning -> oldest entries -> UTF-8-safe clamp). Compaction throwaway side calls also omit the primary agent's `ctx.system` (zero prompt-cache reuse on throwaway sessions and conflicting agent instructions).

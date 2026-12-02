@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { agyAcpDataDir } from "./constants";
+import { MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock } from "./process";
 
@@ -202,32 +202,215 @@ function contentOutcome(parts: Part[]): ToolOutcome {
   return { text: lines.join("\n"), isError: false, ...(images.length ? { images } : {}) };
 }
 
-export function renderCheckpoint(messages: LanguageModelV3Message[]): string {
-  const entries: string[] = [];
+const CHECKPOINT_OPEN = "<conversation-checkpoint>\n";
+const CHECKPOINT_CLOSE = "\n</conversation-checkpoint>";
+const ENTRY_SEP = "\n\n";
+const CHECKPOINT_WRAPPER_BYTES = Buffer.byteLength(CHECKPOINT_OPEN + CHECKPOINT_CLOSE, "utf8");
+const TOOL_OUTPUT_TIERS = [4_000, 1_000] as const;
+const TOOL_CALL_INPUT_CAP = 2_000;
+
+type AssistantPart =
+  | { kind: "text"; text: string }
+  | { kind: "reasoning"; text: string }
+  | { kind: "tool-call"; prefix: string; input: string };
+
+type CheckpointEntry =
+  | { kind: "user"; text: string }
+  | { kind: "assistant"; parts: AssistantPart[] }
+  | { kind: "tool"; header: string; body: string; rawBytes: number };
+
+function byteLen(s: string): number {
+  return Buffer.byteLength(s, "utf8");
+}
+
+function sliceHeadUtf8(s: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(s, "utf8");
+  if (buf.length <= maxBytes) return s;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function sliceTailUtf8(s: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(s, "utf8");
+  if (buf.length <= maxBytes) return s;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
+
+function truncateHeadTail(text: string, maxBytes: number, sep = "\n"): string {
+  const total = byteLen(text);
+  if (total <= maxBytes) return text;
+  const maxMarker = byteLen(`${sep}[... ${total} bytes omitted ...]${sep}`);
+  if (maxBytes <= maxMarker) return sliceHeadUtf8(text, maxBytes);
+  const keep = maxBytes - maxMarker;
+  const headBytes = Math.ceil(keep / 2);
+  const tailBytes = keep - headBytes;
+  const head = sliceHeadUtf8(text, headBytes);
+  const tail = sliceTailUtf8(text, tailBytes);
+  const omitted = total - byteLen(head) - byteLen(tail);
+  return `${head}${sep}[... ${omitted} bytes omitted ...]${sep}${tail}`;
+}
+
+function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
+  const entries: CheckpointEntry[] = [];
   for (const m of messages) {
     if (m.role === "system") continue;
     if (m.role === "user") {
       const body = (m.content as Part[])
         .map((p) => (p.type === "text" ? p.text : p.type === "file" ? fileNote(p) : `[${p.type}]`))
         .join("\n");
-      entries.push(`[user]\n${body}`);
+      entries.push({ kind: "user", text: `[user]\n${body}` });
     } else if (m.role === "assistant") {
-      const lines: string[] = [];
+      const parts: AssistantPart[] = [];
       for (const p of m.content as Part[]) {
-        if (p.type === "text" || p.type === "reasoning") lines.push(p.text);
+        if (p.type === "text") parts.push({ kind: "text", text: p.text });
+        else if (p.type === "reasoning") parts.push({ kind: "reasoning", text: p.text });
         else if (p.type === "tool-call") {
-          lines.push(`[tool-call:${p.toolName} id=${p.toolCallId}] ${canonicalJson(p.input)}`);
+          parts.push({
+            kind: "tool-call",
+            prefix: `[tool-call:${p.toolName} id=${p.toolCallId}] `,
+            input: canonicalJson(p.input),
+          });
         }
       }
-      entries.push(`[assistant]\n${lines.join("\n")}`);
+      entries.push({ kind: "assistant", parts });
     } else if (m.role === "tool") {
       for (const p of m.content as Part[]) {
         if (p.type !== "tool-result") continue;
-        entries.push(`[tool:${p.toolName} id=${p.toolCallId}]\n${toOutcome(p.output).text}`);
+        const body = toOutcome(p.output).text;
+        entries.push({
+          kind: "tool",
+          header: `[tool:${p.toolName} id=${p.toolCallId}]`,
+          body,
+          rawBytes: byteLen(body),
+        });
       }
     }
   }
-  return `<conversation-checkpoint>\n${entries.join("\n\n")}\n</conversation-checkpoint>`;
+  return entries;
+}
+
+function renderEntry(e: CheckpointEntry): string {
+  if (e.kind === "user") return e.text;
+  if (e.kind === "tool") return `${e.header}\n${e.body}`;
+  const lines = e.parts.map((p) => (p.kind === "tool-call" ? `${p.prefix}${p.input}` : p.text));
+  return `[assistant]\n${lines.join("\n")}`;
+}
+
+function joinedBytes(items: string[]): number {
+  if (items.length === 0) return 0;
+  let total = (items.length - 1) * ENTRY_SEP.length;
+  for (const s of items) total += byteLen(s);
+  return total;
+}
+
+function updateEntry(entries: CheckpointEntry[], rendered: string[], idx: number, total: number): number {
+  const next = renderEntry(entries[idx]!);
+  const delta = byteLen(next) - byteLen(rendered[idx]!);
+  rendered[idx] = next;
+  return total + delta;
+}
+
+function omissionMarker(count: number): string {
+  return `[${count} earlier message${count === 1 ? "" : "s"} omitted]`;
+}
+
+function packTail(rendered: string[], start: number, budget: number, pinnedFirst?: string): string[] | undefined {
+  const maxDropped = rendered.length - start;
+  const sep = ENTRY_SEP.length;
+  const head = pinnedFirst !== undefined ? [pinnedFirst] : [];
+  const baseBytes = pinnedFirst !== undefined ? byteLen(pinnedFirst) + sep : 0;
+
+  const tail: string[] = [];
+  let tailBytes = 0;
+  for (let i = rendered.length - 1; i >= start; i--) {
+    const item = rendered[i]!;
+    const itemBytes = byteLen(item);
+    const dropped = i - start;
+    const markerBytes = dropped > 0 ? byteLen(omissionMarker(dropped)) + sep : 0;
+    const nextTailBytes = tailBytes + itemBytes + (tail.length > 0 ? sep : 0);
+    if (baseBytes + markerBytes + nextTailBytes > budget) break;
+    tail.push(item);
+    tailBytes = nextTailBytes;
+  }
+  if (tail.length === 0) return undefined;
+  tail.reverse();
+  return [...head, omissionMarker(maxDropped - tail.length), ...tail];
+}
+
+export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: number = MAX_PROMPT_BYTES): string {
+  const entries = toEntries(messages);
+  const rendered = entries.map(renderEntry);
+  let total = joinedBytes(rendered);
+  const bodyBudget = maxBytes - CHECKPOINT_WRAPPER_BYTES;
+  if (bodyBudget < 0) {
+    return sliceHeadUtf8(`${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`, maxBytes);
+  }
+  if (total <= bodyBudget) {
+    return `${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
+  }
+
+  // Stage 1: shrink tool outputs oldest-first (4 KB -> 1 KB -> one-line stub).
+  for (const cap of TOOL_OUTPUT_TIERS) {
+    for (let i = 0; i < entries.length && total > bodyBudget; i++) {
+      const e = entries[i]!;
+      if (e.kind !== "tool" || byteLen(e.body) <= cap) continue;
+      e.body = truncateHeadTail(e.body, cap);
+      total = updateEntry(entries, rendered, i, total);
+    }
+  }
+  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
+    const e = entries[i]!;
+    if (e.kind !== "tool") continue;
+    const stub = `[tool output omitted: ${e.rawBytes} bytes]`;
+    if (byteLen(stub) < byteLen(e.body)) {
+      e.body = stub;
+      total = updateEntry(entries, rendered, i, total);
+    }
+  }
+
+  // Stage 2: cap oversized tool-call JSON payloads oldest-first.
+  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
+    const e = entries[i]!;
+    if (e.kind !== "assistant") continue;
+    for (const p of e.parts) {
+      if (total <= bodyBudget) break;
+      if (p.kind !== "tool-call" || byteLen(p.input) <= TOOL_CALL_INPUT_CAP) continue;
+      p.input = truncateHeadTail(p.input, TOOL_CALL_INPUT_CAP, " ");
+      total = updateEntry(entries, rendered, i, total);
+    }
+  }
+
+  // Stage 3: drop reasoning from older assistant messages oldest-first.
+  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
+    const e = entries[i]!;
+    if (e.kind !== "assistant" || !e.parts.some((p) => p.kind === "reasoning")) continue;
+    e.parts = e.parts.filter((p) => p.kind !== "reasoning");
+    total = updateEntry(entries, rendered, i, total);
+  }
+
+  if (total <= bodyBudget) {
+    return `${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
+  }
+
+  // Stage 4: evict oldest entries while preserving a small initial user prompt and newest entries.
+  const canPinFirst =
+    entries.length > 1 && entries[0]!.kind === "user" && byteLen(rendered[0]!) <= Math.floor(bodyBudget / 4);
+  const packed =
+    (canPinFirst ? packTail(rendered, 1, bodyBudget, rendered[0]!) : undefined) ??
+    packTail(rendered, 0, bodyBudget);
+  if (packed) {
+    return `${CHECKPOINT_OPEN}${packed.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
+  }
+
+  // Stage 5: hard UTF-8 byte clamp on the last entry when even it exceeds the budget.
+  const last = rendered[rendered.length - 1] ?? "";
+  const fallback = rendered.length > 1 ? `${omissionMarker(rendered.length - 1)}${ENTRY_SEP}${last}` : last;
+  return `${CHECKPOINT_OPEN}${truncateHeadTail(fallback, bodyBudget)}${CHECKPOINT_CLOSE}`;
 }
 
 export type SyncDecision =
@@ -238,14 +421,30 @@ export type SyncDecision =
       toolResults: Array<{ toolCallId: string; outcome: ToolOutcome }>;
     };
 
+function textBlocksBytes(blocks: AcpContentBlock[]): number {
+  let total = 0;
+  let count = 0;
+  for (const b of blocks) {
+    if (b.type !== "text") continue;
+    total += byteLen(b.text) + (count > 0 ? ENTRY_SEP.length : 0);
+    count++;
+  }
+  return total;
+}
+
 /** Checkpoint of everything but a trailing user message, which is appended as normal blocks. */
-function historyBlocks(msgs: LanguageModelV3Message[]): AcpContentBlock[] {
+function historyBlocks(msgs: LanguageModelV3Message[], maxBytes: number = MAX_PROMPT_BYTES): AcpContentBlock[] {
   const last = msgs[msgs.length - 1];
   if (msgs.length === 1 && last?.role === "user") return userBlocks(last);
   if (last?.role === "user") {
-    return [{ type: "text", text: renderCheckpoint(msgs.slice(0, -1)) }, ...userBlocks(last)];
+    const trailing = userBlocks(last);
+    const trailingBytes = textBlocksBytes(trailing);
+    const sep = trailingBytes > 0 ? ENTRY_SEP.length : 0;
+    const checkpointBudget = maxBytes - trailingBytes - sep;
+    if (checkpointBudget < CHECKPOINT_WRAPPER_BYTES) return trailing;
+    return [{ type: "text", text: renderCheckpoint(msgs.slice(0, -1), checkpointBudget) }, ...trailing];
   }
-  return [{ type: "text", text: renderCheckpoint(msgs) }];
+  return [{ type: "text", text: renderCheckpoint(msgs, maxBytes) }];
 }
 
 function toolResultsOf(msgs: LanguageModelV3Message[]) {
@@ -265,20 +464,21 @@ export function decideSync(
   record: SessionRecord | undefined,
   prompt: LanguageModelV3Prompt,
   fingerprint: string,
+  maxBytes: number = MAX_PROMPT_BYTES,
 ): SyncDecision {
   const msgs = prompt.filter((m) => m.role !== "system");
-  if (!record) return { kind: "fresh", blocks: historyBlocks(msgs) };
+  if (!record) return { kind: "fresh", blocks: historyBlocks(msgs, maxBytes) };
 
   const hashes = record.messageHashes;
   const isPrefix =
     hashes.length <= msgs.length && hashes.every((h, i) => hashMessage(msgs[i]!) === h);
   if (record.fingerprint !== fingerprint || !isPrefix) {
-    return { kind: "changed", blocks: historyBlocks(msgs) };
+    return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
   }
 
   const afterPrefix = msgs.slice(hashes.length);
   if (record.interrupted) {
-    return { kind: "catch-up", blocks: [{ type: "text", text: renderCheckpoint(afterPrefix) }] };
+    return { kind: "catch-up", blocks: [{ type: "text", text: renderCheckpoint(afterPrefix, maxBytes) }] };
   }
 
   let start = 0;
@@ -292,5 +492,5 @@ export function decideSync(
   if (tail.every((m) => m.role === "tool")) {
     return { kind: "continue", blocks: [], toolResults: toolResultsOf(tail) };
   }
-  return { kind: "catch-up", blocks: historyBlocks(tail) };
+  return { kind: "catch-up", blocks: historyBlocks(tail, maxBytes) };
 }
