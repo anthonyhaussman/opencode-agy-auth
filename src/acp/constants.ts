@@ -53,8 +53,16 @@ export const CANCELLED_TEXT = "Cancelled by user";
 export const SESSION_HEADER = "x-opencode-session-id";
 export const KIND_HEADER = "x-opencode-request-kind";
 
-export function agyAcpDataDir(env: NodeJS.ProcessEnv = process.env): string {
-  const base = env.XDG_DATA_HOME || path.join(env.HOME || os.homedir(), ".local/share");
+export function agyAcpDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const base =
+    platform === "win32"
+      ? env.XDG_DATA_HOME ||
+        env.LOCALAPPDATA ||
+        path.join(env.USERPROFILE || env.HOME || os.homedir(), ".local", "share")
+      : env.XDG_DATA_HOME || path.join(env.HOME || os.homedir(), ".local/share");
   return path.join(base, "opencode", "agy-acp");
 }
 
