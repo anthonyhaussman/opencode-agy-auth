@@ -78,7 +78,8 @@ export function cancelledCallText(toolName: string): string {
   );
 }
 
-const AGY_RETRY_LINE = /^\s*⚠ API error \(attempt \d+\): RESOURCE_EXHAUSTED \(code 429\)[^\n]*\s*$/;
+const AGY_RETRY_LINE =
+  /^\s*⚠ API error \(attempt \d+\): (?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|OVERLOADED|[^\n]*\bcode (?:429|500|502|503|504)\b)[^\n]*\s*$/;
 const AGY_RATE_LIMIT_LINE = /^\s*⚠ (RESOURCE_EXHAUSTED \(code 429\)[^\n]*?)\s*$/;
 
 export class StreamMapper {
@@ -90,6 +91,8 @@ export class StreamMapper {
   rateLimit?: string;
   /** Provider-executed calls that failed since agy last wrote text. */
   failedCalls: string[] = [];
+
+  constructor(private readonly idPrefix = "") {}
 
   map(update: AcpSessionUpdate): MappedEvent {
     switch (update.sessionUpdate) {
@@ -153,7 +156,7 @@ export class StreamMapper {
     const parts: LanguageModelV3StreamPart[] = [];
     if (this.open?.kind !== kind) {
       parts.push(...this.close());
-      const id = `${kind}-${this.counter++}`;
+      const id = `${this.idPrefix}${kind}-${this.counter++}`;
       this.open = { kind, id };
       parts.push({ type: `${kind}-start`, id });
     }
@@ -237,13 +240,13 @@ export function mapUsage(u?: AcpUsage): LanguageModelV3Usage {
   return {
     inputTokens: {
       total: input,
-      noCache: input === undefined ? undefined : input - (cacheRead ?? 0) - (cacheWrite ?? 0),
+      noCache: input === undefined ? undefined : Math.max(0, input - (cacheRead ?? 0) - (cacheWrite ?? 0)),
       cacheRead,
       cacheWrite,
     },
     outputTokens: {
       total: out,
-      text: out !== undefined && thought !== undefined ? out - thought : undefined,
+      text: out !== undefined && thought !== undefined ? Math.max(0, out - thought) : undefined,
       reasoning: thought,
     },
   };

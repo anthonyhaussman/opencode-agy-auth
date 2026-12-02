@@ -53,6 +53,28 @@ describe("agy 429 chat text", () => {
     expect(m.map(msg("HTTP 429 means too many requests")).parts).toHaveLength(2);
     expect(m.rateLimit).toBeUndefined();
   });
+
+  it.each([
+    "\n⚠ API error (attempt 1): UNAVAILABLE (code 503): Service unavailable.\n",
+    "\n⚠ API error (attempt 2): INTERNAL (code 500): Internal error encountered.\n",
+    "\n⚠ API error (attempt 3): DEADLINE_EXCEEDED: Request timed out.\n",
+    "\n⚠ API error (attempt 1): OVERLOADED: Model overloaded.\n",
+    "\n⚠ API error (attempt 2): Bad gateway (code 502): upstream failed.\n",
+    "\n⚠ API error (attempt 1): Gateway timeout (code 504)\n",
+  ])("drops transient retry notice %j while keeping normal text", (notice) => {
+    const m = new StreamMapper();
+    expect(m.map(msg(notice)).parts).toEqual([]);
+    expect(m.rateLimit).toBeUndefined();
+    const parts = m.map(msg("Normal reply")).parts;
+    expect(parts.map((p) => p.type)).toEqual(["text-start", "text-delta"]);
+  });
+
+  it("does not suppress non-transient API errors or ordinary 503 text", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg("⚠ API error (attempt 1): INVALID_ARGUMENT (code 400): bad input")).parts).toHaveLength(2);
+    expect(m.map(msg("Server returned UNAVAILABLE (code 503)")).parts).toHaveLength(1);
+    expect(m.rateLimit).toBeUndefined();
+  });
 });
 
 describe("text and reasoning blocks", () => {
@@ -88,6 +110,23 @@ describe("text and reasoning blocks", () => {
     expect(m.map({ sessionUpdate: "agent_message_chunk", content: { type: "image" } }).parts).toEqual([]);
     expect(m.map(msg("")).parts).toEqual([]);
     expect(m.flush()).toEqual([]);
+  });
+
+  it("prefixes text and reasoning block ids when idPrefix is given", () => {
+    const m = new StreamMapper("r1-");
+    const r = m.map(thought("hmm")).parts;
+    const t = m.map(msg("hi")).parts;
+    const end = m.flush();
+    expect(r).toEqual([
+      { type: "reasoning-start", id: "r1-reasoning-0" },
+      { type: "reasoning-delta", id: "r1-reasoning-0", delta: "hmm" },
+    ]);
+    expect(t).toEqual([
+      { type: "reasoning-end", id: "r1-reasoning-0" },
+      { type: "text-start", id: "r1-text-1" },
+      { type: "text-delta", id: "r1-text-1", delta: "hi" },
+    ]);
+    expect(end).toEqual([{ type: "text-end", id: "r1-text-1" }]);
   });
 });
 
@@ -364,5 +403,16 @@ describe("mapUsage", () => {
   });
   it("leaves text undefined without thought tokens", () => {
     expect(mapUsage({ outputTokens: 5 }).outputTokens).toEqual({ total: 5, text: undefined, reasoning: undefined });
+  });
+  it("clamps negative noCache and text token counts to zero", () => {
+    const u = mapUsage({
+      inputTokens: 100,
+      cachedReadTokens: 80,
+      cachedWriteTokens: 50,
+      outputTokens: 20,
+      thoughtTokens: 35,
+    });
+    expect(u.inputTokens).toEqual({ total: 100, noCache: 0, cacheRead: 80, cacheWrite: 50 });
+    expect(u.outputTokens).toEqual({ total: 20, text: 0, reasoning: 35 });
   });
 });

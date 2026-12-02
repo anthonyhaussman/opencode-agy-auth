@@ -13,10 +13,11 @@ import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/erro
 import {
   AgyAcpLanguageModel,
   COMPACTION_SYSTEM_TEXT,
+  LiveSession,
   SIDE_CALL_SYSTEM_TEXT,
   type AgyAcpDeps,
-  type LiveSession,
 } from "../../src/acp/language-model";
+import { PendingTools } from "../../src/acp/mcp-bridge";
 import { AgyProcessPool } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
@@ -156,6 +157,18 @@ async function waitFor<T>(fn: () => T | undefined | false, ms = 5000): Promise<T
   }
 }
 
+function trackClaims() {
+  const counts = new Map<PendingTools, number>();
+  const orig = PendingTools.prototype.claim;
+  const spy = vi.spyOn(PendingTools.prototype, "claim").mockImplementation(function (this: PendingTools, ...args) {
+    const res = orig.apply(this, args);
+    counts.set(this, (counts.get(this) ?? 0) + 1);
+    return res;
+  });
+  extraCleanup.push(async () => spy.mockRestore());
+  return (pending: PendingTools) => counts.get(pending) ?? 0;
+}
+
 const finishOf = (parts: LanguageModelV3StreamPart[]) => parts.find((p) => p.type === "finish") as any;
 const errorsOf = (parts: LanguageModelV3StreamPart[]) => parts.filter((p) => p.type === "error") as any[];
 const promptTexts = (h: Harness) =>
@@ -285,6 +298,7 @@ describe("AgyAcpLanguageModel", () => {
           { tool: "read", args: { path: "a" }, toolCallId: "t1" },
           { tool: "read", args: { path: "b" }, toolCallId: "t2" },
         ],
+        notifyAfter: [chunk("done")],
         reply: END,
       },
     ]);
@@ -420,6 +434,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("abort_while_tool_pending", async () => {
+    const claims = trackClaims();
     const h = harness([
       INIT,
       AUTH,
@@ -436,7 +451,7 @@ describe("AgyAcpLanguageModel", () => {
     const first = await run(h, opts(history, { tools: [READ_TOOL], abortSignal: ac.signal }));
     expect(finishOf(first).finishReason.unified).toBe("tool-calls");
     const live = h.deps.pool.get("ses-1")!;
-    await waitFor(() => live.claimed.has("t1"));
+    await waitFor(() => claims(live.pending) >= 1);
 
     ac.abort();
     await waitFor(() => h.recv("session/cancel").length === 1);
@@ -803,6 +818,156 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(parts).finishReason.unified).toBe("stop");
   });
 
+  it("reports an empty reply when a post-tool resumed turn ends with thinking only", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("hmm", "agent_thought_chunk")],
+        reply: END,
+      },
+    ]);
+    const history = [user("read a")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+
+    const second = await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    const errors = errorsOf(second);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.code).toBe("empty_reply");
+    expect(finishOf(second)).toBeUndefined();
+    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+  });
+
+  it("side-call thinking-only retry via doGenerate uses distinct part ids without clobbering", async () => {
+    const h = harness(
+      {
+        runs: [
+          [INIT, AUTH, NEW, THINK_ONLY, CLOSE],
+          [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE],
+        ],
+      } as never,
+      { deps: { bridgeConnectTimeoutMs: 1 } },
+    );
+    let streamed!: Promise<LanguageModelV3StreamPart[]>;
+    const origDoStream = h.model.doStream.bind(h.model);
+    vi.spyOn(h.model, "doStream").mockImplementation(async (opt) => {
+      const { stream } = await origDoStream(opt);
+      const [copy, forGenerate] = stream.tee();
+      streamed = collect(copy);
+      return { stream: forGenerate };
+    });
+
+    const res = await h.model.doGenerate(opts([system("Generate a title"), user("hello")], SIDE("title")));
+    const parts = await streamed;
+    const startIds = parts
+      .filter((p) => p.type === "reasoning-start" || p.type === "text-start")
+      .map((p: any) => p.id);
+
+    expect(startIds).toEqual(["reasoning-0", "r1-text-0"]);
+    expect(res.content).toEqual([
+      { type: "reasoning", text: "hmm" },
+      { type: "text", text: "Title" },
+    ]);
+    expect(res.finishReason.unified).toBe("stop");
+  });
+
+  it("aborting a throwaway call while LiveSession.create is in flight errors immediately and disposes the late session", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const ensurePlugin = vi.fn(() => gate);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK, CLOSE], {
+      deps: { ensurePlugin, bridgeConnectTimeoutMs: 1 },
+    });
+    let lateLive: LiveSession | undefined;
+    let disposeDone: Promise<void> | undefined;
+    const origDispose = LiveSession.prototype.dispose;
+    const disposeSpy = vi.spyOn(LiveSession.prototype, "dispose").mockImplementation(function (this: LiveSession) {
+      lateLive = this;
+      disposeDone = origDispose.call(this);
+      return disposeDone;
+    });
+    let pending: Promise<LanguageModelV3StreamPart[]> | undefined;
+    extraCleanup.push(async () => {
+      open();
+      disposeSpy.mockRestore();
+      if (pending) await pending;
+      if (disposeDone) await disposeDone;
+    });
+
+    const ac = new AbortController();
+    pending = run(h, opts([user("hello")], { abortSignal: ac.signal }, ""));
+    await waitFor(() => ensurePlugin.mock.calls.length === 1);
+    ac.abort(new Error("abort startup"));
+
+    const raced = await Promise.race([
+      pending.then((parts) => ({ kind: "settled" as const, parts })),
+      new Promise<{ kind: "hung" }>((resolve) => setTimeout(() => resolve({ kind: "hung" }), 100)),
+    ]);
+    expect(raced.kind).toBe("settled");
+    if (raced.kind !== "settled") return;
+    expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort startup"]);
+    expect(finishOf(raced.parts)).toBeUndefined();
+
+    open();
+    await waitFor(() => disposeSpy.mock.calls.length === 1);
+    await disposeDone!;
+    expect(lateLive!.dead).toBe(true);
+    await expect(fetch(lateLive!.bridge.url, { method: "POST" })).rejects.toThrow();
+    expect(h.recv("session/prompt")).toHaveLength(0);
+  });
+
+  it("aborting a throwaway call while auth is in flight errors without starting agy", async () => {
+    let resolveAuth!: () => void;
+    const authGate = new Promise<void>((resolve) => {
+      resolveAuth = resolve;
+    });
+    const auth = vi.fn(async () => {
+      await authGate;
+      return { method: "oauth-personal" as const, identity: "none" };
+    });
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK, CLOSE], {
+      deps: { auth, bridgeConnectTimeoutMs: 1 },
+    });
+    const ac = new AbortController();
+    const pending = run(h, opts([user("hello")], { abortSignal: ac.signal }, ""));
+    await waitFor(() => auth.mock.calls.length === 1);
+    ac.abort(new Error("abort auth"));
+    resolveAuth();
+    const parts = await pending;
+    expect(errorsOf(parts).map((e) => e.error.message)).toEqual(["abort auth"]);
+    expect(finishOf(parts)).toBeUndefined();
+    expect(h.starts()).toHaveLength(0);
+  });
+
+  it("aborting a throwaway call between retries errors without starting a second agy process", async () => {
+    const ac = new AbortController();
+    const log = vi.fn((_level: "info" | "warn" | "error", msg: string) => {
+      if (msg.includes("retrying once")) ac.abort(new Error("stop retry"));
+    });
+    const h = harness(
+      {
+        runs: [
+          [INIT, AUTH, NEW, THINK_ONLY, CLOSE],
+          [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE],
+        ],
+      } as never,
+      { deps: { log, bridgeConnectTimeoutMs: 1 } },
+    );
+    const parts = await run(h, opts([system("Generate a title"), user("hello")], { ...SIDE("title"), abortSignal: ac.signal }));
+    expect(errorsOf(parts).map((e) => e.error.message)).toEqual(["stop retry"]);
+    expect(finishOf(parts)).toBeUndefined();
+    expect(h.starts()).toHaveLength(1);
+  });
+
   it("replaces the caller system prompt in compaction side calls", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective")], reply: END }, CLOSE], {
       deps: { bridgeConnectTimeoutMs: 1 },
@@ -1054,6 +1219,52 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
   });
 
+  it("openSession clears stale toolCalls, callOrder, pending calls, and late results", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("done")],
+        reply: END,
+      },
+      CLOSE,
+      { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
+      { expect: "session/prompt", toolCall: { toolCallId: "t1" }, reply: END },
+    ]);
+    const history = [user("read a")];
+    await run(h, opts(history, { tools: [READ_TOOL] }));
+    await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    const live = h.deps.pool.get("ses-1")!;
+    live.callOrder.push("stale-order");
+    live.pending.expect({ callId: "stale-pending", toolName: "read", input: { path: "p" } });
+    const claimedPending = live.pending.claim("read", { path: "p" });
+    live.pending.expect({ callId: "stale-late", toolName: "read", input: { path: "l" } });
+    live.pending.abandon("read", { path: "l" });
+    live.pending.resolve("stale-late", { text: "stale late", isError: false });
+
+    await live.openSession();
+
+    expect(live.callOrder).toEqual([]);
+    const pendingResult = await Promise.race([
+      claimedPending,
+      new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 50)),
+    ]);
+    expect(pendingResult).toEqual({ text: CANCELLED_TEXT, isError: true });
+    expect(live.pending.size).toBe(0);
+    expect(live.pending.takeLateResults()).toEqual([]);
+
+    const turn = live.startTurn([{ type: "text", text: "fresh" }]);
+    await turn.done;
+    await waitFor(() => permissionReplies(h).length === 2);
+    expect(h.deps.log).toHaveBeenCalledWith("warn", "agy-acp: rejected agy tool (unknown) (call t1)");
+  });
+
   it("resumes the stored agy session when the process died while idle", async () => {
     const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];
@@ -1117,6 +1328,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("starts a new prompt when a user message arrives while a tool is pending", async () => {
+    const claims = trackClaims();
     const h = harness([
       INIT,
       AUTH,
@@ -1126,7 +1338,7 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
-    await waitFor(() => h.deps.pool.get("ses-1")!.claimed.has("t1"));
+    await waitFor(() => claims(h.deps.pool.get("ses-1")!.pending) >= 1);
     const parts = await run(h, opts([...history, assistantCall("t1", { path: "a" }), user("never mind")], { tools: [READ_TOOL] }));
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(h.recv("session/cancel")).toHaveLength(1);
@@ -1144,11 +1356,12 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     parts.filter((p) => p.type === "text-delta").map((p: any) => p.delta);
 
   it("cancel_ignored_by_agy_respawns_after_grace", async () => {
+    const claims = trackClaims();
     const h = harness([INIT, AUTH, NEW, HANGING_TOOL], { deps: { cancelSettleTimeoutMs: 100 } });
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
     const first = h.deps.pool.get("ses-1")!;
-    await waitFor(() => first.claimed.has("t1"));
+    await waitFor(() => claims(first.pending) >= 1);
     writeFileSync(
       path.join(h.dir, "scenario.json"),
       JSON.stringify([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("fresh")], reply: END }]),
@@ -1168,11 +1381,12 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
   });
 
   it("abort_while_waiting_on_cancelled_turn", async () => {
+    const claims = trackClaims();
     const h = harness([INIT, AUTH, NEW, HANGING_TOOL], { deps: { cancelSettleTimeoutMs: 60_000 } });
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
     const live = h.deps.pool.get("ses-1")!;
-    await waitFor(() => live.claimed.has("t1"));
+    await waitFor(() => claims(live.pending) >= 1);
 
     const ac = new AbortController();
     const pending = run(
