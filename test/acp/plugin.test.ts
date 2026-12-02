@@ -22,6 +22,16 @@ describe("plugin entry point", () => {
     expect(register.registerAgyAcpProvider).toHaveBeenCalledWith(ctx);
   });
 
+  it("returns a cleanup disposer that invokes dispose() on teardown", async () => {
+    const dispose = vi.fn(async () => {});
+    register.registerAgyAcpProvider.mockResolvedValueOnce({ dispose });
+    const cleanup = await setupAgyPlugin(ctx);
+    expect(typeof cleanup).toBe("function");
+    expect(dispose).not.toHaveBeenCalled();
+    await (cleanup as () => Promise<void>)();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
   it("logs and swallows a registration failure", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     register.registerAgyAcpProvider.mockRejectedValueOnce(new Error("boom"));

@@ -1,5 +1,5 @@
 import { registerAgyAcpProvider } from "./register";
-import type { OpenCodeV2PluginContext, OpenCodeV2PluginDefinition } from "./types";
+import type { OpenCodeV2Cleanup, OpenCodeV2PluginContext, OpenCodeV2PluginDefinition } from "./types";
 
 /**
  * Plugin id. It stays `google-agy` (the id of earlier releases) so hosts that
@@ -8,9 +8,10 @@ import type { OpenCodeV2PluginContext, OpenCodeV2PluginDefinition } from "./type
 export const AGY_PLUGIN_ID = "google-agy";
 
 /** OpenCode v2 setup: registers the google-agy-acp provider. */
-export async function setupAgyPlugin(ctx: OpenCodeV2PluginContext): Promise<void> {
+export async function setupAgyPlugin(ctx: OpenCodeV2PluginContext): Promise<OpenCodeV2Cleanup | void> {
   try {
-    await registerAgyAcpProvider(ctx);
+    const reg = await registerAgyAcpProvider(ctx);
+    return () => reg.dispose();
   } catch (e) {
     console.warn(`[Agy Auth] google-agy-acp registration failed: ${e instanceof Error ? e.message : e}`);
   }

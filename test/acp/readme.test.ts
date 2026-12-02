@@ -37,4 +37,9 @@ describe("README", () => {
   it("no longer documents the v1 runtime", () => {
     expect(readme).not.toMatch(/OpenCode v1|server\(options\)/);
   });
+
+  it("documents cleanup disposer in process lifetime", () => {
+    expect(readme).not.toContain("has no disposer");
+    expect(readme).toContain("cleanup disposer");
+  });
 });

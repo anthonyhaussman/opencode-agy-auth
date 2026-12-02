@@ -93,7 +93,7 @@ describe("registerCatalog", () => {
     let transform: ((draft: any) => void) | undefined;
     const ctx = { catalog: { transform: (fn: (draft: any) => void) => void (transform = fn) } };
     const reg = new ModelRegistry(vi.fn(), vi.fn());
-    registerCatalog(ctx, "aisdk:x", () => reg.list());
+    await registerCatalog(ctx, "aisdk:x", () => reg.list());
 
     const run = () => {
       const update = vi.fn();
@@ -107,5 +107,32 @@ describe("registerCatalog", () => {
       [AGY_ACP_PROVIDER_ID, "m1"],
       [AGY_ACP_PROVIDER_ID, "m2"],
     ]);
+  });
+
+  it("awaits and returns disposer handles from catalog or provider/model transforms", async () => {
+    const catalogDispose = vi.fn();
+    const catalogHandles = await registerCatalog(
+      { catalog: { transform: async () => ({ dispose: catalogDispose }) } },
+      "aisdk:x",
+      () => [],
+    );
+    expect(catalogHandles).toHaveLength(1);
+    await catalogHandles[0]!.dispose();
+    expect(catalogDispose).toHaveBeenCalledTimes(1);
+
+    const providerDispose = vi.fn();
+    const modelDispose = vi.fn();
+    const splitHandles = await registerCatalog(
+      {
+        provider: { transform: async () => ({ dispose: providerDispose }) },
+        model: { transform: () => ({ dispose: modelDispose }) },
+      },
+      "aisdk:x",
+      () => [],
+    );
+    expect(splitHandles).toHaveLength(2);
+    for (const handle of splitHandles) await handle.dispose();
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+    expect(modelDispose).toHaveBeenCalledTimes(1);
   });
 });

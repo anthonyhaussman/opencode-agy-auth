@@ -532,6 +532,25 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(rec.reload).toHaveBeenCalledTimes(2);
   });
 
+  it("ignores empty onModels([]) without wiping previously registered models or reloading", async () => {
+    const { ctx, rec } = fakeCtx();
+    const listModels = vi.fn(async () => ({ models: MODELS, recognized: true }));
+    const reg = await register(ctx, { listModels });
+    await reg.modelsReady;
+    expect(rec.reload).toHaveBeenCalledTimes(1);
+
+    reg.deps.onModels!([]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(rec.reload).toHaveBeenCalledTimes(1);
+    await rec.apply();
+    expect(modelIds(rec)).toEqual([
+      ["m-high", "Model High"],
+      ["m-low", "Model Low"],
+    ]);
+  });
+
   it("ignores a discovery that finishes after dispose", async () => {
     const { ctx, rec } = fakeCtx();
     let resolve!: (v: { models: typeof MODELS; recognized: boolean }) => void;
@@ -659,12 +678,13 @@ describe("registerAgyAcpProvider: aisdk and session hooks", () => {
     await register(ctx);
     const entry = rec.sessionHooks.find((h) => h.name === "retry")!;
     expect(entry.opts).toEqual({ providerID: AGY_ACP_PROVIDER_ID });
-    const ev: any = { attempt: 1, providerID: AGY_ACP_PROVIDER_ID };
+    const ev: any = { attempt: 1, model: { providerID: AGY_ACP_PROVIDER_ID }, decision: { retry: true, delay: 1000 } };
     await entry.handler(ev);
-    expect(ev.retryable).toBe(false);
-    const other: any = { attempt: 1, model: { providerID: "openai" } };
+    expect(ev.decision).toEqual({ retry: false });
+    expect(ev.retryable).toBeUndefined();
+    const other: any = { attempt: 1, model: { providerID: "openai" }, decision: { retry: true, delay: 1000 } };
     await entry.handler(other);
-    expect(other.retryable).toBeUndefined();
+    expect(other.decision).toEqual({ retry: true, delay: 1000 });
     await entry.handler(undefined);
   });
 });
@@ -685,6 +705,16 @@ describe("registerAgyAcpProvider: integration and auth", () => {
     expect(JSON.stringify(byId("agent-platform").form)).toMatch(/gcloud auth application-default login/);
     expect(methods.find((m) => m.type === "key")).toMatchObject({ type: "key", label: expect.stringMatching(/Gemini API key/) });
     expect(methods).toHaveLength(4);
+  });
+
+  it("oauth-personal description omits the stale ToS warning", async () => {
+    const { ctx, rec } = fakeCtx();
+    await register(ctx);
+    await rec.apply();
+    const personal = rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal");
+    expect(personal?.form?.[0]?.description).toBe(
+      'Run "agy" in a terminal and sign in with your Google account, then confirm here.',
+    );
   });
 
   it("maps stored credentials to the agy auth method and api key", async () => {
@@ -929,6 +959,75 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     const { ctx } = fakeCtx();
     const reg = await register(ctx, { pool });
     await reg.dispose();
+    expect(disposeAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispose() awaits and disposes catalog, integration, aisdk, and session registrations", async () => {
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    const order: string[] = [];
+    const makeHandle = (label: string) => ({
+      dispose: vi.fn(async () => {
+        await Promise.resolve();
+        order.push(label);
+      }),
+    });
+    const catalogHandle = makeHandle("catalog");
+    const integrationHandle = makeHandle("integration");
+    const sdkHandle = makeHandle("sdk");
+    const modelRequestHandle = makeHandle("model.request");
+    const retryHandle = makeHandle("retry");
+
+    const { ctx } = fakeCtx();
+    ctx.catalog.transform = vi.fn(async () => catalogHandle);
+    ctx.integration.transform = vi.fn(async () => integrationHandle);
+    ctx.aisdk.hook = vi.fn(async () => sdkHandle);
+    ctx.session.hook = vi.fn(async (name: string) => (name === "model.request" ? modelRequestHandle : retryHandle));
+
+    const reg = await register(ctx, { pool });
+    await reg.dispose();
+
+    expect(catalogHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(integrationHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(sdkHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(modelRequestHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(retryHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["catalog", "integration", "sdk", "model.request", "retry"]);
+    expect(disposeAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispose() disposes provider/model transforms and tolerates throwing disposers", async () => {
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    const providerDispose = vi.fn(() => {
+      throw new Error("sync boom");
+    });
+    const modelDispose = vi.fn(async () => {
+      throw new Error("async boom");
+    });
+    const integrationDispose = vi.fn(async () => {});
+    const sdkDispose = vi.fn();
+    const modelRequestDispose = vi.fn();
+    const retryDispose = vi.fn(async () => {});
+
+    const { ctx } = fakeCtx({ hooks: true });
+    ctx.provider.transform = vi.fn(async () => ({ dispose: providerDispose }));
+    ctx.model.transform = vi.fn(async () => ({ dispose: modelDispose }));
+    ctx.integration.transform = vi.fn(async () => ({ dispose: integrationDispose }));
+    ctx.aisdk.hook = vi.fn(async () => ({ dispose: sdkDispose }));
+    ctx.session.hook = vi.fn(async (name: string) => ({
+      dispose: name === "model.request" ? modelRequestDispose : retryDispose,
+    }));
+
+    const reg = await register(ctx, { pool });
+    await expect(reg.dispose()).resolves.toBeUndefined();
+
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+    expect(modelDispose).toHaveBeenCalledTimes(1);
+    expect(integrationDispose).toHaveBeenCalledTimes(1);
+    expect(sdkDispose).toHaveBeenCalledTimes(1);
+    expect(modelRequestDispose).toHaveBeenCalledTimes(1);
+    expect(retryDispose).toHaveBeenCalledTimes(1);
     expect(disposeAll).toHaveBeenCalledTimes(1);
   });
 

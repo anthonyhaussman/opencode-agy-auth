@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import type { AcpModelInfo } from "./process";
+import type { OpenCodeV2Registration } from "./types";
 
 
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
@@ -91,19 +92,31 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.enabled = true;
 }
 
+export function isRegistration(value: unknown): value is OpenCodeV2Registration {
+  return typeof value === "object" && value !== null && typeof (value as OpenCodeV2Registration).dispose === "function";
+}
+
 /** Registers the provider and its models with whichever catalog API the host exposes. */
-export function registerCatalog(ctx: any, pkg: string, models: () => AcpModelInfo[]): void {
+export async function registerCatalog(
+  ctx: any,
+  pkg: string,
+  models: () => AcpModelInfo[],
+): Promise<OpenCodeV2Registration[]> {
   const provider = (editor: any) => editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
   const model = (editor: any) => {
     for (const info of models()) editor?.update?.(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
   };
+  const handles: unknown[] = [];
   if (ctx.provider?.transform && ctx.model?.transform) {
-    ctx.provider.transform(provider);
-    ctx.model.transform(model);
-    return;
+    handles.push(await ctx.provider.transform(provider));
+    handles.push(await ctx.model.transform(model));
+  } else {
+    handles.push(
+      await ctx.catalog?.transform?.((draft: any) => {
+        provider(draft?.provider);
+        model(draft?.model);
+      }),
+    );
   }
-  ctx.catalog?.transform?.((draft: any) => {
-    provider(draft?.provider);
-    model(draft?.model);
-  });
+  return handles.filter(isRegistration);
 }
