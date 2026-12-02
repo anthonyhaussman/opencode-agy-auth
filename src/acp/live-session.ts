@@ -75,7 +75,7 @@ class Signal {
 /** One agy `session/prompt`; it can outlive a single doStream (open across tool calls). */
 export class LiveTurn {
   readonly queue: TurnEvent[] = [];
-  readonly mapper = new StreamMapper();
+  readonly mapper: StreamMapper;
   readonly parked = new Set<string>();
   readonly signal = new Signal();
   settled?: { result?: PromptResult; error?: unknown };
@@ -87,6 +87,10 @@ export class LiveTurn {
   answered = false;
   /** Latest context use agy reported through `usage_update` (tokens). */
   contextUsed?: number;
+
+  constructor(idPrefix = "") {
+    this.mapper = new StreamMapper(idPrefix);
+  }
 
   setAbortSignal(signal: AbortSignal | undefined, onAbort: (reason: unknown) => void): void {
     this.detachAbort?.();
@@ -124,7 +128,6 @@ export class LiveSession implements PoolEntry {
   record?: SessionRecord;
   /** True while the current agy session was resumed from the store (it already holds the history). */
   resumed = false;
-  readonly claimed = new Set<string>();
   readonly callOrder: string[] = [];
   private readonly toolCalls = new Map<string, AcpToolCall>();
   private readonly deadListeners: Array<() => void> = [];
@@ -205,6 +208,10 @@ export class LiveSession implements PoolEntry {
 
   /** Opens a new agy session (closing the current one, if any). */
   async openSession(): Promise<AcpModelInfo[]> {
+    this.toolCalls.clear();
+    this.callOrder.length = 0;
+    this.pending.rejectAll(CANCELLED_TEXT);
+    this.pending.takeLateResults();
     if (this.agySessionId) await this.proc.closeSession(this.agySessionId);
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
@@ -247,14 +254,13 @@ export class LiveSession implements PoolEntry {
   }
 
   private markClaimed(id: string): void {
-    this.claimed.add(id);
     this.turn?.parked.add(id);
     this.turn?.signal.fire();
   }
 
-  startTurn(blocks: AcpContentBlock[]): LiveTurn {
+  startTurn(blocks: AcpContentBlock[], idPrefix = ""): LiveTurn {
     const sessionId = this.agySessionId!;
-    const turn = new LiveTurn();
+    const turn = new LiveTurn(idPrefix);
     this.turn = turn;
     const unsubscribe = this.proc.onUpdate(sessionId, (u) => {
       if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {

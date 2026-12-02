@@ -336,6 +336,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
 
   private async runThrowaway(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
     const auth = await this.deps.auth();
+    if (o.abortSignal?.aborted) {
+      out.error(o.abortSignal.reason);
+      return;
+    }
     // Advertise a full tool list: agy rewrites one shared schema cache per bridge on
     // every tools/list, so an empty list here would wipe the main session's schemas.
     const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
@@ -348,7 +352,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const blocks = decideSync(undefined, o.prompt, "").blocks;
     // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
     for (let attempt = 0; ; attempt++) {
-      const live = await LiveSession.create(this.deps, {
+      if (o.abortSignal?.aborted) {
+        out.error(o.abortSignal.reason);
+        return;
+      }
+      const createPromise = LiveSession.create(this.deps, {
         key: undefined,
         fingerprint: "",
         tools,
@@ -356,9 +364,20 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         session: this.sessionParams({ ...ctx, system: sideCallSystem }, []),
         auth,
       });
+      const acquired = await waitBounded(createPromise, o.abortSignal);
+      if (acquired.kind !== "done") {
+        void createPromise.then(
+          (live) => live.dispose(),
+          () => {},
+        );
+        out.error(o.abortSignal!.reason);
+        return;
+      }
+      const live = acquired.value;
+      const idPrefix = attempt > 0 ? `r${attempt}-` : "";
       let outcome: StepResult;
       try {
-        outcome = await this.step(o, live, blocks, out, attempt === 0);
+        outcome = await this.step(o, live, blocks, out, attempt === 0, idPrefix);
       } finally {
         live.turn?.detachAbort?.();
         await live.proc.closeSession(live.agySessionId!);
@@ -391,15 +410,16 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     decisionBlocks: AcpContentBlock[],
     out: Out,
     retryEmpty = false,
+    idPrefix = "",
   ): Promise<StepResult> {
     let last: PromptResult | undefined;
     let nudged = false;
-    if (live.turn) {
-      const drained = live.turn;
-      const settled = await this.drive(o, live, drained, out);
+    const resumedTurn = live.turn;
+    if (resumedTurn) {
+      const settled = await this.drive(o, live, resumedTurn, out);
       if (!settled) return;
       last = settled;
-      const nudge = failedCallsNudge(drained, settled);
+      const nudge = failedCallsNudge(resumedTurn, settled);
       if (nudge && decisionBlocks.length === 0) {
         nudged = true;
         decisionBlocks = [nudge];
@@ -407,6 +427,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
     const blocks = cleanBlocks([...lateBlocks(live.pending.takeLateResults()), ...decisionBlocks]);
     if (blocks.length === 0) {
+      if (resumedTurn && !resumedTurn.answered) {
+        await this.markInterrupted(live);
+        out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
+        return;
+      }
       await this.writeRecord(live, o);
       out.emit({
         type: "finish",
@@ -415,14 +440,14 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       return;
     }
-    let turn = live.startTurn(blocks);
+    let turn = live.startTurn(blocks, idPrefix);
     let result = await this.drive(o, live, turn, out);
     if (!result) return;
     // agy ends the turn after a denied built-in call: continue once so the task does not halt.
     const nudge = nudged ? undefined : failedCallsNudge(turn, result);
     if (nudge) {
       const first = turn;
-      turn = live.startTurn([nudge]);
+      turn = live.startTurn([nudge], `${idPrefix}n-`);
       result = await this.drive(o, live, turn, out);
       if (!result) return;
       turn.answered ||= first.answered;
@@ -447,6 +472,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     turn: LiveTurn,
     out: Out,
   ): Promise<PromptResult | undefined> {
+    turn.answered = false;
     turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
     out.onCancel = () => turn.signal.fire();
     const outcome = await this.consume(turn, out);
