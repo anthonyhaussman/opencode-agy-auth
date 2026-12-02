@@ -6,7 +6,7 @@ import { defaultExec, type ExecFn } from "./binary";
 import { AGY_PLUGIN_NAME, agyAcpDataDir } from "./constants";
 
 /** Bump whenever any file under agy-plugin/ changes (must equal plugin.json version). */
-export const AGY_PLUGIN_VERSION = "1.0.1";
+export const AGY_PLUGIN_VERSION = "1.0.2";
 
 export const AGY_PLUGIN_NOTICE =
   'google-agy-acp installed the agy plugin "opencode-bridge" into agy\'s global plugins (~/.gemini/config/plugins/) so agy can call OpenCode tools. Remove it with: agy plugin uninstall opencode-bridge';
@@ -35,6 +35,20 @@ function sameEnv(a: Record<string, string> | undefined, b: Record<string, string
 }
 
 export type AgyPluginStatus = "installed" | "updated" | "current";
+
+export function parsePluginListState(
+  stdout: string,
+  name: string = AGY_PLUGIN_NAME,
+): "enabled" | "disabled" | "missing" {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^[-*]\s+/, "");
+    if (!line.startsWith(name)) continue;
+    const next = line[name.length];
+    if (next !== undefined && !/[\s(]/.test(next)) continue;
+    return /\bdisabled\b/i.test(line) ? "disabled" : "enabled";
+  }
+  return "missing";
+}
 
 export function agyPluginTemplateDir(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
@@ -104,17 +118,33 @@ export async function ensureAgyPlugin(o: {
   const stampFile = path.join(dataDir, "agy-plugin", "installed.json");
   const stamp = await readStamp(stampFile);
 
-  let listed = false;
+  let pluginState: "enabled" | "disabled" | "missing" = "missing";
   try {
     const { stdout } = await exec(o.agyPath, ["plugin", "list"]);
-    listed = stdout.includes(AGY_PLUGIN_NAME);
+    pluginState = parsePluginListState(stdout, AGY_PLUGIN_NAME);
   } catch {
-    listed = false;
+    pluginState = "missing";
   }
 
+  const listed = pluginState !== "missing";
   const materialized = typeof stamp?.dir === "string" && existsSync(path.join(stamp.dir, "bridge-proxy.mjs"));
-  if (stamp && stamp.version === version && stamp.nodePath === nodePath && sameEnv(stamp.launchEnv, launchEnv) && listed && materialized) {
-    return { status: "current", dir: stamp.dir, version };
+  const upToDate = Boolean(
+    stamp &&
+      stamp.version === version &&
+      stamp.nodePath === nodePath &&
+      sameEnv(stamp.launchEnv, launchEnv) &&
+      materialized,
+  );
+  if (upToDate && pluginState === "enabled") {
+    return { status: "current", dir: stamp!.dir, version };
+  }
+  if (upToDate && pluginState === "disabled") {
+    try {
+      await exec(o.agyPath, ["plugin", "enable", AGY_PLUGIN_NAME]);
+      return { status: "updated", dir: stamp!.dir, version };
+    } catch {
+      // Fall through to materialize + uninstall + reinstall.
+    }
   }
 
   const dir = await materializeAgyPlugin({

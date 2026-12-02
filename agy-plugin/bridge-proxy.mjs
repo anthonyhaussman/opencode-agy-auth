@@ -4,13 +4,22 @@ import readline from "node:readline";
 
 const url = process.env.AGY_ACP_BRIDGE_URL;
 const token = process.env.AGY_ACP_BRIDGE_TOKEN;
+const shutdown = new AbortController();
 let sessionId;
 let failing = false;
+let writeChain = Promise.resolve();
+let initPending = Promise.resolve();
 
 function write(message) {
-  return new Promise((resolve) => {
-    process.stdout.write(`${JSON.stringify(message)}\n`, () => resolve());
-  });
+  const line = `${JSON.stringify(message)}\n`;
+  const next = writeChain.then(
+    () =>
+      new Promise((resolve) => {
+        process.stdout.write(line, () => resolve());
+      }),
+  );
+  writeChain = next.catch(() => {});
+  return next;
 }
 
 async function fail(message, reason) {
@@ -42,19 +51,8 @@ function parseBody(contentType, text) {
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-async function forward(line) {
-  if (!line.trim()) return;
-  let message;
-  try {
-    message = JSON.parse(line);
-  } catch {
-    process.stderr.write("bridge-proxy: ignoring non-JSON input line\n");
-    return;
-  }
-  if (!url || !token) {
-    await fail(message, "AGY_ACP_BRIDGE_URL or AGY_ACP_BRIDGE_TOKEN is not set");
-    return;
-  }
+async function send(message) {
+  if (failing || shutdown.signal.aborted) return;
   try {
     const headers = {
       Authorization: `Bearer ${token}`,
@@ -62,10 +60,16 @@ async function forward(line) {
       Accept: "application/json, text/event-stream",
     };
     if (sessionId) headers["Mcp-Session-Id"] = sessionId;
-    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(message) });
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(message),
+      signal: shutdown.signal,
+    });
     const sid = res.headers.get("mcp-session-id");
     if (sid) sessionId = sid;
     const text = await res.text();
+    if (shutdown.signal.aborted) return;
     for (const reply of parseBody(res.headers.get("content-type") ?? "", text)) {
       // Transport-level errors (e.g. a pre-initialize server/discover) carry id null; agy
       // drops replies it cannot correlate, so echo the request id.
@@ -82,11 +86,38 @@ async function forward(line) {
       });
     }
   } catch (error) {
+    if (shutdown.signal.aborted) return;
     await fail(message, error instanceof Error ? error.message : String(error));
   }
+}
+
+function forward(line) {
+  if (!line.trim()) return;
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    process.stderr.write("bridge-proxy: ignoring non-JSON input line\n");
+    return;
+  }
+  if (!url || !token) {
+    void fail(message, "AGY_ACP_BRIDGE_URL or AGY_ACP_BRIDGE_TOKEN is not set");
+    return;
+  }
+  if (message && typeof message === "object" && message.method === "initialize") {
+    const prev = initPending;
+    const next = prev.then(() => send(message));
+    initPending = next.catch(() => {});
+    return next;
+  }
+  const wait = initPending;
+  return wait.then(() => send(message));
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   void forward(line);
+});
+rl.on("close", () => {
+  shutdown.abort();
 });
