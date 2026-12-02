@@ -262,6 +262,44 @@ describe("McpBridge", () => {
     await bridge.close();
     await expect(fetch(bridge.url, { method: "POST" })).rejects.toThrow();
   });
+
+  it("close immediately resolves pending waitForClient to false and clears its timer", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const waiting = bridge.waitForClient(60_000);
+      const waitCallIdx = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 60_000);
+      expect(waitCallIdx).toBeGreaterThanOrEqual(0);
+      waitTimer = setTimeoutSpy.mock.results[waitCallIdx]!.value;
+
+      await bridge.close();
+
+      const result = await Promise.race([waiting, sleep(200).then(() => "hung")]);
+      expect(result).toBe(false);
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(waitTimer);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      if (waitTimer) clearTimeout(waitTimer);
+    }
+  });
+
+  it("waitForClient after close immediately resolves to false without arming a timer", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    await bridge.close();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const result = await Promise.race([bridge.waitForClient(50), sleep(200).then(() => "hung")]);
+      expect(result).toBe(false);
+      expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === 50)).toBe(false);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
 });
 
 describe("McpBridge resilience", () => {

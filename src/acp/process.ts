@@ -12,6 +12,8 @@ import {
   BRIDGE_URL_ENV,
   IDLE_TIMEOUT_MS,
   MODE_CONFIG_ID,
+  RPC_CONTROL_TIMEOUT_MS,
+  SESSION_CLOSE_TIMEOUT_MS,
   STARTUP_TIMEOUT_MS,
 } from "./constants";
 import { createAgyDebugLog } from "./debug";
@@ -64,6 +66,8 @@ export interface AgyProcessOptions {
   env: NodeJS.ProcessEnv;
   startupTimeoutMs?: number;
   idleTimeoutMs?: number;
+  controlTimeoutMs?: number;
+  closeTimeoutMs?: number;
   authMethod?: AgyAuthMethod;
 }
 
@@ -188,6 +192,8 @@ export class AgyAcpProcess {
     private readonly child: ChildProcess,
     private readonly conn: JsonRpcConnection,
     private readonly idleTimeoutMs: number,
+    private readonly controlTimeoutMs: number,
+    private readonly closeTimeoutMs: number,
     exited: Promise<AgyExit>,
   ) {
     this.exited = exited;
@@ -269,7 +275,14 @@ export class AgyAcpProcess {
       });
     });
 
-    const proc = new AgyAcpProcess(child, conn, opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS, exited);
+    const proc = new AgyAcpProcess(
+      child,
+      conn,
+      opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS,
+      opts.controlTimeoutMs ?? RPC_CONTROL_TIMEOUT_MS,
+      opts.closeTimeoutMs ?? SESSION_CLOSE_TIMEOUT_MS,
+      exited,
+    );
 
     const startupMs = opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
@@ -312,17 +325,17 @@ export class AgyAcpProcess {
     this.idleTimer.unref?.();
   }
 
-  private async rpc<T>(method: string, params: unknown): Promise<T> {
+  private async rpc<T>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
     this.touch();
     try {
-      return await this.conn.request<T>(method, params);
+      return await this.conn.request<T>(method, params, timeoutMs !== undefined ? { timeoutMs } : {});
     } finally {
       this.touch();
     }
   }
 
   async newSession(p: NewSessionParams): Promise<NewSessionResult> {
-    const res = await this.rpc<any>("session/new", sessionParams(p));
+    const res = await this.rpc<any>("session/new", sessionParams(p), this.controlTimeoutMs);
     return this.applySelections(res.sessionId, res, p);
   }
 
@@ -331,7 +344,7 @@ export class AgyAcpProcess {
    * prompt cache). Rejects when agy no longer knows the session.
    */
   async resumeSession(sessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
-    const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) });
+    const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) }, this.controlTimeoutMs);
     return this.applySelections(sessionId, res ?? {}, p);
   }
 
@@ -340,18 +353,22 @@ export class AgyAcpProcess {
     const currentModelId: string | undefined = res.models?.currentModelId;
 
     if (p.modelId && p.modelId !== currentModelId) {
-      await this.rpc("session/set_model", { sessionId, modelId: p.modelId });
+      await this.rpc("session/set_model", { sessionId, modelId: p.modelId }, this.controlTimeoutMs);
     }
     const configMode = Array.isArray(res.configOptions)
       ? res.configOptions.find((o: any) => o?.id === MODE_CONFIG_ID)?.currentValue
       : undefined;
     const currentMode: string | undefined = res.modes?.currentModeId ?? configMode;
     if (currentMode !== undefined && currentMode !== "default") {
-      await this.rpc("session/set_config_option", {
-        sessionId,
-        configId: MODE_CONFIG_ID,
-        value: "default",
-      });
+      await this.rpc(
+        "session/set_config_option",
+        {
+          sessionId,
+          configId: MODE_CONFIG_ID,
+          value: "default",
+        },
+        this.controlTimeoutMs,
+      );
     }
     return { sessionId, models, currentModelId };
   }
@@ -374,7 +391,7 @@ export class AgyAcpProcess {
   async closeSession(sessionId: string): Promise<void> {
     this.updateHandlers.delete(sessionId);
     try {
-      await this.rpc("session/close", { sessionId });
+      await this.rpc("session/close", { sessionId }, this.closeTimeoutMs);
     } catch {
       // Best effort: the session may already be gone.
     }
