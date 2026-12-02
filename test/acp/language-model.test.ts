@@ -8,7 +8,7 @@ import type {
   LanguageModelV3StreamPart,
 } from "@ai-sdk/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CANCELLED_TEXT, STILL_RUNNING_TEXT } from "../../src/acp/constants";
+import { CANCELLED_TEXT, MAX_PROMPT_BYTES, STILL_RUNNING_TEXT } from "../../src/acp/constants";
 import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
 import {
   AgyAcpLanguageModel,
@@ -729,24 +729,51 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
   });
 
-  it("puts the summary-only instruction first in compaction side calls", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Goal")], reply: END }, CLOSE], {
+  it("replaces the caller system prompt in compaction side calls", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective")], reply: END }, CLOSE], {
       deps: { bridgeConnectTimeoutMs: 1 },
     });
     const parts = await run(h, opts([system("You are an explorer"), user("hello")], SIDE("compaction")));
     expect(errorsOf(parts)).toHaveLength(0);
     const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
-    expect(append.startsWith(`${COMPACTION_SYSTEM_TEXT}\n\nYou are an explorer`)).toBe(true);
-    expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
+    expect(append).toBe(`${COMPACTION_SYSTEM_TEXT}\n\n${SIDE_CALL_SYSTEM_TEXT}`);
+    expect(append).not.toContain("You are an explorer");
   });
 
-  it("does not add the compaction instruction to title side calls", async () => {
+  it("keeps the caller system prompt and skips compaction text in title side calls", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("T")], reply: END }, CLOSE], {
       deps: { bridgeConnectTimeoutMs: 1 },
     });
     await run(h, opts([system("Generate a title"), user("hello")], SIDE("title")));
     const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
     expect(append).not.toContain(COMPACTION_SYSTEM_TEXT);
+    expect(append).toContain("Generate a title");
+    expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
+  });
+
+  it("budgets compaction side-call prompts so the trailing template survives under MAX_PROMPT_BYTES", async () => {
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective\nDone")], reply: END }, CLOSE], {
+      deps: { bridgeConnectTimeoutMs: 1 },
+    });
+    const template = "<template>\n## Objective\n## Work State\n## Next Move\n</template>";
+    const parts = await run(
+      h,
+      opts(
+        [
+          system("Huge primary system prompt"),
+          user("initial task"),
+          assistantCall("c1", { path: "big.log" }),
+          toolResult("c1", "x".repeat(250_000)),
+          user(template),
+        ],
+        SIDE("compaction"),
+      ),
+    );
+    expect(errorsOf(parts)).toHaveLength(0);
+    const promptBlocks = h.recv("session/prompt")[0].message.params.prompt as Array<{ type: string; text: string }>;
+    const totalBytes = promptBlocks.reduce((sum, b, i) => sum + Buffer.byteLength(b.text, "utf8") + (i > 0 ? 2 : 0), 0);
+    expect(totalBytes).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+    expect(promptBlocks[promptBlocks.length - 1]).toEqual({ type: "text", text: template });
   });
 
   it("side calls advertise the request tools but refuse to run them", async () => {

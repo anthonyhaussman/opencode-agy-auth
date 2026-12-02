@@ -13,6 +13,13 @@ export const BRIDGE_CONNECT_TIMEOUT_MS = 10_000;
 export const CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 export const MCP_HARD_TIMEOUT_MS = 180_000;
 export const MCP_SOFT_TIMEOUT_MS = 170_000;
+/**
+ * Conservative UTF-8 byte ceiling for a single `session/prompt` payload.
+ * agy tail-truncates UserInput steps past 64,000 estimated tokens (~192,000 bytes
+ * including wrapper XML), which would drop trailing instructions such as OpenCode's
+ * compaction template.
+ */
+export const MAX_PROMPT_BYTES = 160_000;
 
 export const AGY_PLUGIN_NAME = "opencode-bridge";
 export const AGY_AGENT_NAME = "opencode";
