@@ -194,7 +194,7 @@ function errorResult(text: string) {
 
 export class McpBridge {
   private clientSeen = false;
-  private waiters: Array<() => void> = [];
+  private waiters: Array<(connected: boolean) => void> = [];
   private closed = false;
   private current: { mcp: Server; transport: StreamableHTTPServerTransport };
   private http!: HttpServer;
@@ -328,15 +328,16 @@ export class McpBridge {
     this.clientSeen = true;
     const waiters = this.waiters;
     this.waiters = [];
-    for (const wake of waiters) wake();
+    for (const wake of waiters) wake(true);
   }
 
   waitForClient(timeoutMs: number): Promise<boolean> {
     if (this.clientSeen) return Promise.resolve(true);
+    if (this.closed) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
-      const wake = () => {
+      const wake = (connected: boolean) => {
         clearTimeout(timer);
-        resolve(true);
+        resolve(connected);
       };
       const timer = setTimeout(() => {
         this.waiters = this.waiters.filter((w) => w !== wake);
@@ -349,6 +350,9 @@ export class McpBridge {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const wake of waiters) wake(false);
     await this.current.mcp.close().catch(() => {});
     await new Promise<void>((resolve) => {
       this.http.close(() => resolve());

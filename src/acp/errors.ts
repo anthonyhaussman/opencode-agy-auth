@@ -85,6 +85,13 @@ export function classifyAgyError(e: unknown): { code: AgyErrorCode; message: str
     return { code: "bridge_unreachable", message: BRIDGE_NOT_CONNECTED_TEXT };
   }
   if (/agy acp exited/i.test(text)) return { code: "crash", message: `agy crashed: ${text}` };
+  if (
+    /RESOURCE_EXHAUSTED|\bcode\s*429\b|\b429\b.*(?:too many requests|rate.?limit|quota)|rate.?limit(?:ed)?|quota exceeded/i.test(
+      text,
+    )
+  ) {
+    return { code: "rate_limited", message: text };
+  }
   return { code: "other", message: text };
 }
 

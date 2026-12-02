@@ -59,6 +59,43 @@ describe("classifyAgyError", () => {
     expect(e.message).toContain("segfault");
   });
 
+  it("classifies RPC 429 and quota errors as rate_limited", () => {
+    const rpc429 = new JsonRpcError(-32603, "RESOURCE_EXHAUSTED (code 429)");
+    expect(classifyAgyError(rpc429)).toEqual({ code: "rate_limited", message: "RESOURCE_EXHAUSTED (code 429)" });
+    const rpcData = new JsonRpcError(-32603, "internal", { status: "RESOURCE_EXHAUSTED" });
+    expect(classifyAgyError(rpcData).code).toBe("rate_limited");
+    expect(classifyAgyError(new Error("429 Too Many Requests"))).toEqual({
+      code: "rate_limited",
+      message: "429 Too Many Requests",
+    });
+    expect(classifyAgyError(new Error("quota exceeded for project"))).toEqual({
+      code: "rate_limited",
+      message: "quota exceeded for project",
+    });
+    expect(classifyAgyError(new Error("request was rate limited"))).toEqual({
+      code: "rate_limited",
+      message: "request was rate limited",
+    });
+    expect(classifyAgyError(new Error("HTTP 429: quota exhausted"))).toEqual({
+      code: "rate_limited",
+      message: "HTTP 429: quota exhausted",
+    });
+  });
+
+  it("keeps tos_disabled, auth_required, and crash ahead of rate_limited and ignores bare 429", () => {
+    const tos = new JsonRpcError(
+      -32603,
+      "RESOURCE_EXHAUSTED (code 429): disabled in this account for violation of Terms of Service",
+    );
+    expect(classifyAgyError(tos)).toEqual({ code: "tos_disabled", message: TOS_DISABLED_TEXT });
+    expect(classifyAgyError(new JsonRpcError(-32000, "RESOURCE_EXHAUSTED (code 429)")).code).toBe("auth_required");
+    expect(classifyAgyError(new Error("agy acp exited (code 1): RESOURCE_EXHAUSTED")).code).toBe("crash");
+    expect(classifyAgyError(new Error("failed on port 429"))).toEqual({
+      code: "other",
+      message: "failed on port 429",
+    });
+  });
+
   it("keeps the original message for anything else", () => {
     expect(classifyAgyError(new Error("weird"))).toEqual({ code: "other", message: "weird" });
     expect(classifyAgyError("plain")).toEqual({ code: "other", message: "plain" });

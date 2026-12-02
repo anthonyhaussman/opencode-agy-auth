@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../src/acp/constants";
 import {
   AgyAcpProcess,
   AgyProcessPool,
@@ -392,6 +393,95 @@ describe("AgyAcpProcess", () => {
     await sleep(20);
     expect(t.recv("session/cancel")[0].message.params).toEqual({ sessionId: "s1" });
     expect(t.recv("session/close")).toHaveLength(2);
+  });
+
+  it("exports default RPC control and session close timeout constants", () => {
+    expect(RPC_CONTROL_TIMEOUT_MS).toBe(30_000);
+    expect(SESSION_CLOSE_TIMEOUT_MS).toBe(5_000);
+  });
+
+  it("times out session/new after controlTimeoutMs", async () => {
+    const t = setup([INIT, { expect: "session/new" }], { controlTimeoutMs: 50 });
+    const p = await t.start();
+    const result = await Promise.race([
+      p.newSession({ cwd: "/w" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/new timed out after 50ms/);
+  });
+
+  it("times out session/resume after controlTimeoutMs", async () => {
+    const t = setup([INIT, { expect: "session/resume" }], { controlTimeoutMs: 50 });
+    const p = await t.start();
+    const result = await Promise.race([
+      p.resumeSession("s1", { cwd: "/w" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/resume timed out after 50ms/);
+  });
+
+  it("times out session/set_model after controlTimeoutMs", async () => {
+    const t = setup(
+      [
+        INIT,
+        { expect: "session/new", reply: { sessionId: "s1", models: { currentModelId: "m1", availableModels: [] } } },
+        { expect: "session/set_model" },
+      ],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    const result = await Promise.race([
+      p.newSession({ cwd: "/w", modelId: "m2" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/set_model timed out after 50ms/);
+  });
+
+  it("times out session/set_config_option after controlTimeoutMs", async () => {
+    const t = setup(
+      [
+        INIT,
+        { expect: "session/new", reply: { sessionId: "s1", modes: { currentModeId: "auto" } } },
+        { expect: "session/set_config_option" },
+      ],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    const result = await Promise.race([
+      p.newSession({ cwd: "/w" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/set_config_option timed out after 50ms/);
+  });
+
+  it("does not apply controlTimeoutMs to session/prompt", async () => {
+    const t = setup(
+      [INIT, { expect: "session/prompt", delayMs: 150, reply: { stopReason: "end_turn" } }],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    const res = await p.prompt("s1", [{ type: "text", text: "hi" }]);
+    expect(res).toEqual({ stopReason: "end_turn", usage: undefined });
+  });
+
+  it("resolves closeSession cleanly after closeTimeoutMs when agent never replies", async () => {
+    const t = setup([INIT, { expect: "session/close" }], { closeTimeoutMs: 50 });
+    const p = await t.start();
+    const result = await Promise.race([p.closeSession("s1").then(() => "closed"), sleep(300).then(() => "hung")]);
+    expect(result).toBe("closed");
+    expect(t.recv("session/close")).toHaveLength(1);
   });
 
   const permStep = [
