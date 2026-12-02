@@ -210,6 +210,11 @@ describe("parsePluginListState", () => {
   it("returns missing on empty output", () => {
     expect(parsePluginListState("")).toBe("missing");
   });
+
+  it("ignores the word disabled when it is part of the plugin name", () => {
+    expect(parsePluginListState("- disabled-helper (enabled, 1.0.0)\n", "disabled-helper")).toBe("enabled");
+    expect(parsePluginListState("- disabled-helper (disabled, 1.0.0)\n", "disabled-helper")).toBe("disabled");
+  });
 });
 
 describe("ensureAgyPlugin", () => {

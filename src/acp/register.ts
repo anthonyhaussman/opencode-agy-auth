@@ -88,9 +88,12 @@ export async function registerAgyAcpProvider(
   let probe: AgyProbe | undefined;
   let lastIdentity: string | undefined;
   let installing: Promise<void> | undefined;
+  // After dispose, late results (probe, discovery, or session/new) never touch status or the catalog.
+  let disposed = false;
   const installers = new Map<string, () => Promise<void>>();
 
   const setStatus = (next: AgyAcpStatus) => {
+    if (disposed) return;
     const previous = status;
     status = next;
     if (previous.status === "needs_auth" || next.status === "needs_auth") void publishStatus(ctx, next);
@@ -98,12 +101,15 @@ export async function registerAgyAcpProvider(
   };
 
   const runProbe = async () => {
+    let next: AgyProbe;
     try {
-      probe = await probeFn(env);
+      next = await probeFn(env);
     } catch (error) {
-      probe = { status: "failed", path: "agy", error: error instanceof Error ? error.message : String(error) };
+      next = { status: "failed", path: "agy", error: error instanceof Error ? error.message : String(error) };
     }
-    setStatus(statusFromProbe(probe));
+    if (disposed) return;
+    probe = next;
+    setStatus(statusFromProbe(next));
   };
 
   const notify = (message: string) => {
@@ -133,8 +139,6 @@ export async function registerAgyAcpProvider(
   // Last list that worked, per account, kept in memory only. A transient
   // `agy models` failure restores it instead of emptying the picker.
   const lastGood = new Map<string, AcpModelInfo[]>();
-  // After dispose, late results (discovery or session/new) never touch the catalog.
-  let disposed = false;
   const setModels = async (gen: number, models: AcpModelInfo[], identity?: string): Promise<void> => {
     if (disposed || gen !== generation) return;
     if (identity !== undefined) lastGood.set(identity, models);
@@ -145,15 +149,18 @@ export async function registerAgyAcpProvider(
   const discover = async (): Promise<void> => {
     const gen = ++generation;
     await probing;
+    if (disposed) return;
     if (probe?.status !== "ready") {
       await setModels(gen, []);
       return;
     }
     const auth = await resolveAuth(ctx);
+    if (disposed) return;
     const fallback = (): AcpModelInfo[] => lastGood.get(auth.identity) ?? [];
     try {
       const authEnv = applyAgyAuthEnv(env, { authMethod: auth.method, ...(auth.apiKey === undefined ? {} : { apiKey: auth.apiKey }) });
       const result = await listModels(probe.path, authEnv);
+      if (disposed) return;
       if (!result.recognized) {
         log("warn", "agy-acp: unrecognized agy models output");
         await setModels(gen, fallback());
@@ -161,6 +168,7 @@ export async function registerAgyAcpProvider(
       }
       await setModels(gen, result.models, auth.identity);
     } catch (error) {
+      if (disposed) return;
       log("warn", `agy-acp: agy models failed: ${error instanceof Error ? error.message : String(error)}`);
       await setModels(gen, fallback());
     }
@@ -215,21 +223,26 @@ export async function registerAgyAcpProvider(
     if (isRegistration(reg)) registrations.push(reg);
   };
 
+  let disposePromise: Promise<void> | undefined;
+  const doDispose = async (): Promise<void> => {
+    for (const reg of registrations.splice(0)) {
+      try {
+        await reg.dispose();
+      } catch {
+        // Ignore individual disposer failures so remaining handles and child processes still clean up.
+      }
+    }
+    await deps.pool.disposeAll();
+  };
+
   const handle: AgyAcpRegistration = {
     deps,
     ready: Promise.resolve(),
     modelsReady: Promise.resolve(),
     status: () => status,
-    dispose: async () => {
+    dispose: () => {
       disposed = true;
-      for (const reg of registrations.splice(0)) {
-        try {
-          await reg.dispose();
-        } catch {
-          // Ignore individual disposer failures so remaining handles and child processes still clean up.
-        }
-      }
-      await deps.pool.disposeAll();
+      return (disposePromise ??= doDispose());
     },
   };
 

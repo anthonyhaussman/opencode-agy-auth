@@ -300,6 +300,14 @@ describe("McpBridge", () => {
       setTimeoutSpy.mockRestore();
     }
   });
+
+  it("waitForClient returns false after close even if a client connected earlier", async () => {
+    const { bridge, client } = await setup();
+    await client.listTools();
+    expect(await bridge.waitForClient(10)).toBe(true);
+    await bridge.close();
+    expect(await bridge.waitForClient(10)).toBe(false);
+  });
 });
 
 describe("McpBridge resilience", () => {

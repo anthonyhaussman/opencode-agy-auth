@@ -366,10 +366,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       const acquired = await waitBounded(createPromise, o.abortSignal);
       if (acquired.kind !== "done") {
-        void createPromise.then(
-          (live) => live.dispose(),
-          () => {},
-        );
+        void createPromise.then((live) => live.dispose()).catch(() => {});
         out.error(o.abortSignal!.reason);
         return;
       }
@@ -440,14 +437,15 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       return;
     }
-    let turn = live.startTurn(blocks, idPrefix);
+    const nextPrefix = resumedTurn ? `${idPrefix}next-` : idPrefix;
+    let turn = live.startTurn(blocks, nextPrefix);
     let result = await this.drive(o, live, turn, out);
     if (!result) return;
     // agy ends the turn after a denied built-in call: continue once so the task does not halt.
     const nudge = nudged ? undefined : failedCallsNudge(turn, result);
     if (nudge) {
       const first = turn;
-      turn = live.startTurn([nudge], `${idPrefix}n-`);
+      turn = live.startTurn([nudge], `${nextPrefix}n-`);
       result = await this.drive(o, live, turn, out);
       if (!result) return;
       turn.answered ||= first.answered;

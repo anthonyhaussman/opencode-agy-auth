@@ -80,6 +80,16 @@ describe("classifyAgyError", () => {
       code: "rate_limited",
       message: "HTTP 429: quota exhausted",
     });
+    expect(classifyAgyError(new Error('{"code": 429}'))).toEqual({
+      code: "rate_limited",
+      message: '{"code": 429}',
+    });
+    expect(classifyAgyError(new Error("code: 429"))).toEqual({
+      code: "rate_limited",
+      message: "code: 429",
+    });
+    expect(classifyAgyError(new Error("code=429")).code).toBe("rate_limited");
+    expect(classifyAgyError(new JsonRpcError(-32603, "internal", { code: 429 })).code).toBe("rate_limited");
   });
 
   it("keeps tos_disabled, auth_required, and crash ahead of rate_limited and ignores bare 429", () => {

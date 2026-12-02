@@ -332,8 +332,8 @@ export class McpBridge {
   }
 
   waitForClient(timeoutMs: number): Promise<boolean> {
-    if (this.clientSeen) return Promise.resolve(true);
     if (this.closed) return Promise.resolve(false);
+    if (this.clientSeen) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
       const wake = (connected: boolean) => {
         clearTimeout(timer);

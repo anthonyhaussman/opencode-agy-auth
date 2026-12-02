@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -350,5 +352,81 @@ describe("bridge-proxy", () => {
     expect(code).toBe(0);
     expect(Date.now() - started).toBeLessThan(1000);
     expect(err).toBe("");
+  });
+
+  it("omits stale Mcp-Session-Id header when sending a second initialize request", async () => {
+    const seen: Array<{ method?: string; sessionId?: string | string[] }> = [];
+    let initCount = 0;
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      seen.push({ method: body.method, sessionId: req.headers["mcp-session-id"] });
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (body.method === "initialize") {
+        initCount++;
+        headers["Mcp-Session-Id"] = `sid-${initCount}`;
+      }
+      res.writeHead(200, headers).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanup.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        }),
+    );
+    const port = (server.address() as AddressInfo).port;
+
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: `http://127.0.0.1:${port}/mcp`, AGY_ACP_BRIDGE_TOKEN: "tok" }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(async () => void child.kill());
+
+    const replies: Array<{ id?: number }> = [];
+    let buf = "";
+    const waitReplies = (count: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (replies.length >= count) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${count} replies, got ${replies.length}`)), 2000);
+        const onData = (chunk: Buffer) => {
+          buf += String(chunk);
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) replies.push(JSON.parse(line));
+            nl = buf.indexOf("\n");
+          }
+          if (replies.length >= count) {
+            clearTimeout(timer);
+            child.stdout.off("data", onData);
+            resolve();
+          }
+        };
+        child.stdout.on("data", onData);
+      });
+
+    const send = (msg: unknown) => child.stdin.write(`${JSON.stringify(msg)}\n`);
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await waitReplies(1);
+    send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    await waitReplies(2);
+    send({ jsonrpc: "2.0", id: 3, method: "initialize", params: {} });
+    await waitReplies(3);
+    send({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+    await waitReplies(4);
+
+    expect(seen).toEqual([
+      { method: "initialize", sessionId: undefined },
+      { method: "tools/list", sessionId: "sid-1" },
+      { method: "initialize", sessionId: undefined },
+      { method: "tools/list", sessionId: "sid-2" },
+    ]);
   });
 });

@@ -55,6 +55,7 @@ export function isPathInside(
   const normFile = isWin
     ? path.win32.normalize(file).replaceAll("\\", "/").toLowerCase()
     : path.posix.normalize(file);
+  if (isWin && normDir === "/" && normFile.startsWith("//")) return false;
   const trimmedDir = normDir.replace(/\/+$/, "");
   const prefix = `${trimmedDir}/`;
   return normFile.startsWith(prefix) && normFile.length > prefix.length;

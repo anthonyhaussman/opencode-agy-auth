@@ -8,7 +8,7 @@ The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_
 
 `index.ts` default-exports the v2 plugin from `src/acp/plugin.ts` (`agyPluginDefinition`, id `google-agy` kept from earlier releases; `setupAgyPlugin(ctx)` calls `registerAgyAcpProvider`). There is no `server()` v1 export. OpenCode contracts are declared locally in `src/acp/types.ts`, so the package depends on no `@opencode-ai/*` package.
 
-`src/acp/register.ts` (`registerAgyAcpProvider`) wires catalog, auth integration, the `aisdk` hook that supplies `AgyAcpLanguageModel`, and the `model.request` / `retry` session hooks (`retryable = false`: agy retries internally). Modules in `src/acp/`:
+`src/acp/register.ts` (`registerAgyAcpProvider`) wires catalog, auth integration, the `aisdk` hook that supplies `AgyAcpLanguageModel`, and the `model.request` / `retry` session hooks (`decision = { retry: false }`: agy retries internally). Modules in `src/acp/`:
 
 | File | Role |
 |---|---|
