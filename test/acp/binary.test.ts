@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import {
   probeAgy,
   resolveAgyPath,
 } from "../../src/acp/binary";
+import { MODELS_EXEC_TIMEOUT_MS } from "../../src/acp/constants";
 
 let dir: string;
 beforeEach(async () => {
@@ -65,6 +66,91 @@ describe("resolveAgyPath", () => {
 
   it("uses process.env by default", async () => {
     await resolveAgyPath();
+  });
+
+  it("ignores directories named agy on POSIX", async () => {
+    await mkdir(path.join(dir, "agy"));
+    expect(await resolveAgyPath({ PATH: dir }, "linux")).toBeNull();
+    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: path.join(dir, "agy"), PATH: "" }, "linux")).toBeNull();
+  });
+
+  it("follows symlinks to executable files", async () => {
+    const target = await makeExe("real-agy");
+    const link = path.join(dir, "agy");
+    await symlink(target, link);
+    expect(await resolveAgyPath({ PATH: dir }, "linux")).toBe(link);
+  });
+
+  it("finds agy.exe on win32 via PATH with semicolon delimiter and PATHEXT", async () => {
+    const exe = await makeExe("agy.exe", 0o644);
+    const otherDir = await mkdtemp(path.join(os.tmpdir(), "agy-other-"));
+    try {
+      const env = { PATH: `${otherDir};${dir}`, PATHEXT: ".EXE;.CMD" };
+      expect(await resolveAgyPath(env, "win32")).toBe(exe);
+    } finally {
+      await rm(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles win32 Path casing, quoted PATH entries, and Pathext order/dedup", async () => {
+    const cmd = await makeExe("agy.cmd", 0o644);
+    await makeExe("agy.exe", 0o644);
+    const env = {
+      Path: `"${dir}";""`,
+      Pathext: "cmd; .EXE ; .CMD ; ",
+    };
+    expect(await resolveAgyPath(env, "win32")).toBe(cmd);
+  });
+
+  it("matches original uppercase extension case on win32 when lowercase does not exist", async () => {
+    const upperExe = await makeExe("agy.EXE", 0o644);
+    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".EXE;.CMD" }, "win32")).toBe(upperExe);
+  });
+
+  it("finds bare agy on win32 PATH when no PATHEXT variant matches", async () => {
+    const bare = await makeExe("agy", 0o644);
+    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".EXE" }, "win32")).toBe(bare);
+  });
+
+  it("resolves win32 OPENCODE_AGY_PATH without .exe suffix and skips appending when extension matches", async () => {
+    const exe = await makeExe("custom-agy.exe", 0o644);
+    const base = path.join(dir, "custom-agy");
+    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: base, PATH: "", PATHEXT: ".EXE;.CMD" }, "win32")).toBe(exe);
+
+    // When override already ends with a PATHEXT extension and does not exist, fall back cleanly.
+    expect(
+      await resolveAgyPath(
+        { OPENCODE_AGY_PATH: path.join(dir, "missing.EXE"), PATH: "", PATHEXT: ".EXE;.CMD" },
+        "win32",
+      ),
+    ).toBeNull();
+  });
+
+  it("falls back to LOCALAPPDATA and USERPROFILE on win32 when absent from PATH", async () => {
+    const localAppData = path.join(dir, "localappdata");
+    const userProfile = path.join(dir, "userprofile");
+    const localBin = path.join(localAppData, "agy", "bin");
+    const userBin = path.join(userProfile, ".local", "bin");
+    await mkdir(localBin, { recursive: true });
+    await mkdir(userBin, { recursive: true });
+    const userExe = path.join(userBin, "agy.exe");
+    await writeFile(userExe, "");
+
+    expect(await resolveAgyPath({ PATH: "", LOCALAPPDATA: localAppData, USERPROFILE: userProfile }, "win32")).toBe(
+      userExe,
+    );
+
+    const localExe = path.join(localBin, "agy.exe");
+    await writeFile(localExe, "");
+    expect(await resolveAgyPath({ PATH: "", LOCALAPPDATA: localAppData, USERPROFILE: userProfile }, "win32")).toBe(
+      localExe,
+    );
+  });
+
+  it("ignores directories named agy or agy.exe on win32", async () => {
+    await mkdir(path.join(dir, "agy"));
+    await mkdir(path.join(dir, "agy.exe"));
+    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".EXE" }, "win32")).toBeNull();
   });
 });
 
@@ -132,6 +218,16 @@ describe("defaultExec", () => {
     const r = await defaultExec(p, []);
     expect(r.stdout).toContain("hi");
   });
+
+  it("respects custom timeoutMs", async () => {
+    const p = await makeExe("echoer3");
+    const ok = await defaultExec(p, [], { timeoutMs: 5_000 });
+    expect(ok.stdout).toContain("hi");
+
+    await expect(
+      defaultExec(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], { timeoutMs: 80 }),
+    ).rejects.toThrow();
+  });
 });
 
 const MODELS_STDOUT = [
@@ -195,14 +291,22 @@ describe("parseAgyModelsOutput", () => {
 });
 
 describe("listAgyModels", () => {
-  it("runs exec(agyPath, [--output-format, stream-json, models])", async () => {
-    const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+  it("runs exec(agyPath, [--output-format, stream-json, models]) with MODELS_EXEC_TIMEOUT_MS", async () => {
+    const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv; timeoutMs?: number }> = [];
     const env = { HOME: "/h" };
     const result = await listAgyModels("/bin/agy", env, async (file, args, opts) => {
-      calls.push({ file, args, env: opts?.env });
+      calls.push({ file, args, env: opts?.env, timeoutMs: opts?.timeoutMs });
       return { stdout: MODELS_STDOUT, stderr: "" };
     });
-    expect(calls).toEqual([{ file: "/bin/agy", args: ["--output-format", "stream-json", "models"], env }]);
+    expect(MODELS_EXEC_TIMEOUT_MS).toBe(30_000);
+    expect(calls).toEqual([
+      {
+        file: "/bin/agy",
+        args: ["--output-format", "stream-json", "models"],
+        env,
+        timeoutMs: MODELS_EXEC_TIMEOUT_MS,
+      },
+    ]);
     expect(result.recognized).toBe(true);
     expect(result.models).toHaveLength(6);
   });

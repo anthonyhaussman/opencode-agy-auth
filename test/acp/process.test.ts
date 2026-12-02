@@ -1,15 +1,20 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AgyAcpProcess,
   AgyProcessPool,
   applyAgyAuthEnv,
   buildAgyEnv,
+  readPackageVersion,
   type AgyProcessOptions,
   type PoolEntry,
 } from "../../src/acp/process";
+
+const pkgVersion = (JSON.parse(readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")) as { version: string })
+  .version;
 
 const fixture = path.resolve(__dirname, "../fixtures/fake-acp-agent.mjs");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -56,6 +61,38 @@ function setup(steps: unknown[], extra: Partial<AgyProcessOptions> = {}, env: No
 afterEach(async () => {
   await Promise.all(procs.map((p) => p.dispose()));
   procs = [];
+});
+
+describe("readPackageVersion", () => {
+  it("reads the package.json version from the current module URL", () => {
+    expect(readPackageVersion()).toBe(pkgVersion);
+  });
+
+  it("skips package.json without a non-empty string version and walks up", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-pkg-"));
+    try {
+      const child = path.join(root, "dist");
+      mkdirSync(child, { recursive: true });
+      writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "9.8.7" }));
+      writeFileSync(path.join(child, "package.json"), JSON.stringify({ type: "module" }));
+      expect(readPackageVersion(pathToFileURL(path.join(child, "index.js")).href)).toBe("9.8.7");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to 0.0.0 when no package.json is reachable", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-nopkg-"));
+    try {
+      const deep = path.join(root, "a", "b", "c", "d", "e");
+      mkdirSync(deep, { recursive: true });
+      expect(readPackageVersion(pathToFileURL(path.join(deep, "mod.js")).href)).toBe("0.0.0");
+      expect(readPackageVersion("file:///mod.js")).toBe("0.0.0");
+      expect(readPackageVersion("not-a-file-url")).toBe("0.0.0");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("buildAgyEnv", () => {
@@ -113,6 +150,8 @@ describe("AgyAcpProcess", () => {
     const p = await t.start();
     const init = t.recv("initialize")[0].message.params;
     expect(init.protocolVersion).toBe(1);
+    expect(init.clientInfo).toEqual({ name: "opencode-agy-acp", version: pkgVersion });
+    expect(init.clientInfo.version).not.toBe("0");
     expect(init.clientCapabilities).toBeDefined();
     expect(init.clientCapabilities.fs).toBeUndefined();
     expect(init.clientCapabilities.terminal).toBeUndefined();
