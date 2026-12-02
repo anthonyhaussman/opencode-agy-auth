@@ -51,7 +51,7 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
-    "@ai-sdk/provider": "4.0.39",
+    "@ai-sdk/provider": "4.0.40",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ajv": "^8.20.0"
   }
