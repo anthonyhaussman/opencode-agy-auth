@@ -1031,6 +1031,52 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(disposeAll).toHaveBeenCalledTimes(1);
   });
 
+  it("cleans up earlier registrations and marks disposed when setup fails mid-way", async () => {
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    const catalogDispose = vi.fn(async () => {});
+    const integrationDispose = vi.fn(async () => {});
+    const sdkDispose = vi.fn(async () => {});
+    const modelRequestDispose = vi.fn(async () => {});
+
+    let resolveList!: (v: { models: Array<{ modelId: string }>; recognized: boolean }) => void;
+    const listModels = vi.fn(
+      () => new Promise<{ models: Array<{ modelId: string }>; recognized: boolean }>((r) => (resolveList = r)),
+    );
+
+    const { ctx, rec } = fakeCtx();
+    ctx.catalog.transform = vi.fn(async () => ({ dispose: catalogDispose }));
+    ctx.integration.transform = vi.fn(async () => ({ dispose: integrationDispose }));
+    ctx.aisdk.hook = vi.fn(async () => ({ dispose: sdkDispose }));
+    ctx.session.hook = vi.fn(async (name: string) => {
+      if (name === "model.request") return { dispose: modelRequestDispose };
+      throw new Error("retry hook rejected");
+    });
+
+    await expect(
+      registerAgyAcpProvider(ctx, {
+        probe: async () => ready(),
+        installer: async () => {},
+        store: new SessionStore(path.join(dir, "sessions.json")),
+        pool,
+        log: vi.fn(),
+        listModels,
+        modelsStartupWaitMs: 0,
+      }),
+    ).rejects.toThrow("retry hook rejected");
+
+    expect(catalogDispose).toHaveBeenCalledTimes(1);
+    expect(integrationDispose).toHaveBeenCalledTimes(1);
+    expect(sdkDispose).toHaveBeenCalledTimes(1);
+    expect(modelRequestDispose).toHaveBeenCalledTimes(1);
+    expect(disposeAll).toHaveBeenCalledTimes(1);
+
+    await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(1));
+    resolveList({ models: [{ modelId: "m-late" }], recognized: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rec.reload).not.toHaveBeenCalled();
+  });
+
   it("uses default deps when no overrides are given", async () => {
     const { ctx } = fakeCtx();
     const reg = await registerAgyAcpProvider(ctx, { probe: async () => ({ status: "missing" }) });

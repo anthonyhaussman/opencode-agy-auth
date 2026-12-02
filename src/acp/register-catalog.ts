@@ -108,8 +108,20 @@ export async function registerCatalog(
   };
   const handles: unknown[] = [];
   if (ctx.provider?.transform && ctx.model?.transform) {
-    handles.push(await ctx.provider.transform(provider));
-    handles.push(await ctx.model.transform(model));
+    const providerHandle = await ctx.provider.transform(provider);
+    handles.push(providerHandle);
+    try {
+      handles.push(await ctx.model.transform(model));
+    } catch (error) {
+      if (isRegistration(providerHandle)) {
+        try {
+          await providerHandle.dispose();
+        } catch {
+          // Ignore disposer failure so the original transform error propagates.
+        }
+      }
+      throw error;
+    }
   } else {
     handles.push(
       await ctx.catalog?.transform?.((draft: any) => {

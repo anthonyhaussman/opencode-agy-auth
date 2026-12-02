@@ -243,40 +243,45 @@ export async function registerAgyAcpProvider(
   handle.ready = probing;
   handle.modelsReady = discover();
 
-  for (const reg of await registerCatalog(ctx, placeholderPackage(), () => registry.list())) track(reg);
-  track(await registerIntegration(ctx));
+  try {
+    for (const reg of await registerCatalog(ctx, placeholderPackage(), () => registry.list())) track(reg);
+    track(await registerIntegration(ctx));
 
-  track(
-    await ctx.aisdk?.hook("sdk", (event: any) => {
-      if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
-      event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, deps) };
-    }),
-  );
+    track(
+      await ctx.aisdk?.hook("sdk", (event: any) => {
+        if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
+        event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, deps) };
+      }),
+    );
 
-  track(
-    await ctx.session.hook(
-      "model.request",
-      (ev) => {
-        if (!ev || !belongsToProvider(ev)) return;
-        ev.headers = ev.headers ?? {};
-        ev.headers[SESSION_HEADER] = ev.sessionID;
-        ev.headers[KIND_HEADER] = ev.kind;
-      },
-      { providerID: AGY_ACP_PROVIDER_ID },
-    ),
-  );
+    track(
+      await ctx.session.hook(
+        "model.request",
+        (ev) => {
+          if (!ev || !belongsToProvider(ev)) return;
+          ev.headers = ev.headers ?? {};
+          ev.headers[SESSION_HEADER] = ev.sessionID;
+          ev.headers[KIND_HEADER] = ev.kind;
+        },
+        { providerID: AGY_ACP_PROVIDER_ID },
+      ),
+    );
 
-  // agy retries internally; OpenCode retrying a turn would replay it.
-  track(
-    await ctx.session.hook(
-      "retry",
-      (ev) => {
-        if (!ev || !belongsToProvider(ev)) return;
-        ev.decision = { retry: false };
-      },
-      { providerID: AGY_ACP_PROVIDER_ID },
-    ),
-  );
+    // agy retries internally; OpenCode retrying a turn would replay it.
+    track(
+      await ctx.session.hook(
+        "retry",
+        (ev) => {
+          if (!ev || !belongsToProvider(ev)) return;
+          ev.decision = { retry: false };
+        },
+        { providerID: AGY_ACP_PROVIDER_ID },
+      ),
+    );
+  } catch (error) {
+    await handle.dispose();
+    throw error;
+  }
 
   // Hosts resolve `opencode run -m` and default models right after setup, so give
   // the first `agy models` a bounded head start; a slow agy still fills the

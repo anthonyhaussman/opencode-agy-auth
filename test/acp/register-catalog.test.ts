@@ -135,4 +135,42 @@ describe("registerCatalog", () => {
     expect(providerDispose).toHaveBeenCalledTimes(1);
     expect(modelDispose).toHaveBeenCalledTimes(1);
   });
+
+  it("disposes the provider handle if model.transform fails", async () => {
+    const providerDispose = vi.fn(async () => {});
+    await expect(
+      registerCatalog(
+        {
+          provider: { transform: async () => ({ dispose: providerDispose }) },
+          model: {
+            transform: async () => {
+              throw new Error("model transform failed");
+            },
+          },
+        },
+        "aisdk:x",
+        () => [],
+      ),
+    ).rejects.toThrow("model transform failed");
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+
+    const throwingDispose = vi.fn(async () => {
+      throw new Error("dispose failed");
+    });
+    await expect(
+      registerCatalog(
+        {
+          provider: { transform: async () => ({ dispose: throwingDispose }) },
+          model: {
+            transform: async () => {
+              throw new Error("model transform failed");
+            },
+          },
+        },
+        "aisdk:x",
+        () => [],
+      ),
+    ).rejects.toThrow("model transform failed");
+    expect(throwingDispose).toHaveBeenCalledTimes(1);
+  });
 });
