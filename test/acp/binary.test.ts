@@ -92,14 +92,58 @@ describe("resolveAgyPath", () => {
     }
   });
 
-  it("handles win32 Path casing, quoted PATH entries, and Pathext order/dedup", async () => {
-    const cmd = await makeExe("agy.cmd", 0o644);
+  it("handles win32 Path casing, quoted PATH entries, and Pathext order/dedup for direct binaries", async () => {
+    const com = await makeExe("agy.com", 0o644);
     await makeExe("agy.exe", 0o644);
-    const env = {
-      Path: `"${dir}";""`,
-      Pathext: "cmd; .EXE ; .CMD ; ",
-    };
-    expect(await resolveAgyPath(env, "win32")).toBe(cmd);
+    await makeExe("agy.bat", 0o644);
+    await makeExe("agy.cmd", 0o644);
+    expect(
+      await resolveAgyPath({ Path: `"${dir}";""`, Pathext: "cmd; com ; .EXE ; .COM ; .BAT ; " }, "win32"),
+    ).toBe(com);
+    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" }, "win32")).toBe(com);
+  });
+
+  it("skips .cmd, .bat, .vbs, and bare agy shims on win32 PATH in favor of agy.exe", async () => {
+    const shimDir = await mkdtemp(path.join(os.tmpdir(), "agy-shims-"));
+    try {
+      for (const name of ["agy", "agy.cmd", "agy.bat", "agy.vbs"]) {
+        await writeFile(path.join(shimDir, name), "shim");
+      }
+      const exe = await makeExe("agy.exe", 0o644);
+      const env = {
+        PATH: `${shimDir};${dir}`,
+        PATHEXT: ".CMD;.BAT;.VBS;.EXE;.COM",
+      };
+      expect(await resolveAgyPath(env, "win32")).toBe(exe);
+
+      // Also skips shims on PATH and falls back to LOCALAPPDATA when no PATH entry has agy.exe/.com.
+      const localAppData = path.join(dir, "localappdata");
+      const localBin = path.join(localAppData, "agy", "bin");
+      await mkdir(localBin, { recursive: true });
+      const fallbackExe = path.join(localBin, "agy.exe");
+      await writeFile(fallbackExe, "");
+      expect(
+        await resolveAgyPath(
+          { PATH: shimDir, PATHEXT: ".CMD;.BAT;.VBS;.EXE;.COM", LOCALAPPDATA: localAppData },
+          "win32",
+        ),
+      ).toBe(fallbackExe);
+
+      // Without any .exe/.com anywhere, returns null rather than selecting shims or bare agy.
+      expect(await resolveAgyPath({ PATH: shimDir, PATHEXT: ".CMD;.BAT;.VBS;.EXE" }, "win32")).toBeNull();
+    } finally {
+      await rm(shimDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to .exe and .com when win32 PATHEXT has no directly spawnable extensions", async () => {
+    const com = await makeExe("agy.com", 0o644);
+    await makeExe("agy.cmd", 0o644);
+    await makeExe("agy.bat", 0o644);
+    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".CMD;.BAT" }, "win32")).toBe(com);
+
+    const exe = await makeExe("agy.exe", 0o644);
+    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".CMD;.BAT" }, "win32")).toBe(exe);
   });
 
   it("matches original uppercase extension case on win32 when lowercase does not exist", async () => {
@@ -107,15 +151,14 @@ describe("resolveAgyPath", () => {
     expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".EXE;.CMD" }, "win32")).toBe(upperExe);
   });
 
-  it("finds bare agy on win32 PATH when no PATHEXT variant matches", async () => {
-    const bare = await makeExe("agy", 0o644);
-    expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".EXE" }, "win32")).toBe(bare);
-  });
+  it("resolves win32 OPENCODE_AGY_PATH literal or without .exe suffix and skips appending when extension matches", async () => {
+    const literal = await makeExe("explicit-agy", 0o644);
+    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: literal, PATH: "" }, "win32")).toBe(literal);
 
-  it("resolves win32 OPENCODE_AGY_PATH without .exe suffix and skips appending when extension matches", async () => {
     const exe = await makeExe("custom-agy.exe", 0o644);
+    await makeExe("custom-agy.cmd", 0o644);
     const base = path.join(dir, "custom-agy");
-    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: base, PATH: "", PATHEXT: ".EXE;.CMD" }, "win32")).toBe(exe);
+    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: base, PATH: "", PATHEXT: ".CMD;.EXE" }, "win32")).toBe(exe);
 
     // When override already ends with a PATHEXT extension and does not exist, fall back cleanly.
     expect(
