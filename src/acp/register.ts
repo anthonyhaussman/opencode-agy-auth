@@ -1,4 +1,4 @@
-import type { OpenCodeV2PluginContext, PluginClient } from "./types";
+import type { OpenCodeV2PluginContext, OpenCodeV2Registration, PluginClient } from "./types";
 import { createAgyPluginInstaller } from "./agy-plugin";
 import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID, KIND_HEADER, MODELS_STARTUP_WAIT_MS, SESSION_HEADER } from "./constants";
@@ -6,7 +6,7 @@ import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
 import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
 import { publishStatus, registerIntegration, resolveAuth, statusFromProbe, type AgyAcpStatus } from "./register-auth";
-import { ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
+import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
 import { SessionStore } from "./session-sync";
 
 export type { AgyAcpStatus } from "./register-auth";
@@ -196,6 +196,7 @@ export async function registerAgyAcpProvider(
       return installing;
     },
     onModels: (models) => {
+      if (models.length === 0) return;
       void setModels(++generation, models, lastIdentity);
     },
     onAuthStatus: (failure) => {
@@ -209,6 +210,11 @@ export async function registerAgyAcpProvider(
     get: () => depOverrides.agyPath ?? (probe?.status === "ready" ? probe.path : "agy"),
   });
 
+  const registrations: OpenCodeV2Registration[] = [];
+  const track = (reg: unknown) => {
+    if (isRegistration(reg)) registrations.push(reg);
+  };
+
   const handle: AgyAcpRegistration = {
     deps,
     ready: Promise.resolve(),
@@ -216,6 +222,13 @@ export async function registerAgyAcpProvider(
     status: () => status,
     dispose: async () => {
       disposed = true;
+      for (const reg of registrations.splice(0)) {
+        try {
+          await reg.dispose();
+        } catch {
+          // Ignore individual disposer failures so remaining handles and child processes still clean up.
+        }
+      }
       await deps.pool.disposeAll();
     },
   };
@@ -230,40 +243,40 @@ export async function registerAgyAcpProvider(
   handle.ready = probing;
   handle.modelsReady = discover();
 
-  registerCatalog(ctx, placeholderPackage(), () => registry.list());
-  registerIntegration(ctx);
+  for (const reg of await registerCatalog(ctx, placeholderPackage(), () => registry.list())) track(reg);
+  track(await registerIntegration(ctx));
 
-  const sdkRegistration = await ctx.aisdk?.hook("sdk", (event: any) => {
-    if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
-    event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, deps) };
-  });
+  track(
+    await ctx.aisdk?.hook("sdk", (event: any) => {
+      if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
+      event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, deps) };
+    }),
+  );
 
-  ctx.session.hook(
-    "model.request",
-    (ev) => {
-      if (!ev || !belongsToProvider(ev)) return;
-      ev.headers = ev.headers ?? {};
-      ev.headers[SESSION_HEADER] = ev.sessionID;
-      ev.headers[KIND_HEADER] = ev.kind;
-    },
-    { providerID: AGY_ACP_PROVIDER_ID },
+  track(
+    await ctx.session.hook(
+      "model.request",
+      (ev) => {
+        if (!ev || !belongsToProvider(ev)) return;
+        ev.headers = ev.headers ?? {};
+        ev.headers[SESSION_HEADER] = ev.sessionID;
+        ev.headers[KIND_HEADER] = ev.kind;
+      },
+      { providerID: AGY_ACP_PROVIDER_ID },
+    ),
   );
 
   // agy retries internally; OpenCode retrying a turn would replay it.
-  ctx.session.hook(
-    "retry",
-    (ev: any) => {
-      if (!ev || !belongsToProvider(ev)) return;
-      ev.retryable = false;
-    },
-    { providerID: AGY_ACP_PROVIDER_ID },
+  track(
+    await ctx.session.hook(
+      "retry",
+      (ev) => {
+        if (!ev || !belongsToProvider(ev)) return;
+        ev.decision = { retry: false };
+      },
+      { providerID: AGY_ACP_PROVIDER_ID },
+    ),
   );
-
-  handle.dispose = async () => {
-    disposed = true;
-    if (sdkRegistration && typeof sdkRegistration.dispose === "function") sdkRegistration.dispose();
-    await deps.pool.disposeAll();
-  };
 
   // Hosts resolve `opencode run -m` and default models right after setup, so give
   // the first `agy models` a bounded head start; a slow agy still fills the

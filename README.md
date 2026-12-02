@@ -45,7 +45,7 @@ Pick a method when connecting the `google-agy-acp` provider:
 - **Shared schema cache.** agy caches tool schemas in `~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/`, shared by all sessions. Concurrent sessions with different tool sets can see each other's schemas; calls to a tool the session does not have are rejected by the bridge.
 - **Other MCP servers are blocked.** MCP servers from other agy plugins are blocked by permission rejection.
 - **Long tool runs.** agy times MCP calls out at 180 s. OpenCode tools that run longer than 170 s return "still running" to agy, and the result is delivered with the next message.
-- **Process lifetime.** agy child processes are not killed when the plugin unloads (the v2 setup hook has no disposer), but they exit after 5 minutes idle or when OpenCode exits.
+- **Process lifetime.** The plugin setup returns a cleanup disposer that terminates active agy child processes when the plugin unloads. Idle processes also exit after 5 minutes or when OpenCode exits.
 
 ### Environment variables
 

@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import type { OpenCodeV2PluginContext } from "./types";
+import type { OpenCodeV2PluginContext, OpenCodeV2Registration } from "./types";
 import type { AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import { classifyAgyError } from "./errors";
 import type { AgyAuthMethod } from "./process";
-import { AGY_ACP_PROVIDER_NAME } from "./register-catalog";
+import { AGY_ACP_PROVIDER_NAME, isRegistration } from "./register-catalog";
 
 export type AgyAcpStatus =
   | { status: "checking" }
@@ -37,7 +37,7 @@ export const AGY_ACP_AUTH_METHODS = [
     "oauth-personal",
     "Google login (personal account, via agy)",
     "Sign in with agy",
-    'Run "agy" in a terminal and sign in with your Google account, then confirm here. Google\'s policy may still disable accounts used through OpenCode; the Gemini API key or Vertex methods are recommended.',
+    'Run "agy" in a terminal and sign in with your Google account, then confirm here.',
   ),
   externalMethod(
     "oauth-business",
@@ -54,13 +54,14 @@ export const AGY_ACP_AUTH_METHODS = [
   ),
 ];
 
-export function registerIntegration(ctx: OpenCodeV2PluginContext): void {
-  (ctx.integration as any)?.transform?.((editor: any) => {
+export async function registerIntegration(ctx: OpenCodeV2PluginContext): Promise<OpenCodeV2Registration | undefined> {
+  const handle = await (ctx.integration as any)?.transform?.((editor: any) => {
     editor?.update?.(AGY_ACP_PROVIDER_ID, (integration: any) => {
       integration.name = AGY_ACP_PROVIDER_NAME;
     });
     for (const registration of AGY_ACP_AUTH_METHODS) editor?.method?.update?.(registration);
   });
+  return isRegistration(handle) ? handle : undefined;
 }
 
 export interface ResolvedAuth {

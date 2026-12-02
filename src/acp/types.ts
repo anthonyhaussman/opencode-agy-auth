@@ -11,8 +11,16 @@ export interface PluginClient {
   };
 }
 
+export interface OpenCodeV2Registration {
+  dispose(): Promise<void> | void;
+}
+
+export type OpenCodeV2Cleanup = () => Promise<void> | void;
+
 export interface OpenCodeV2TransformRegistry<T = any> {
-  transform: (fn: (target: T) => Promise<void> | void) => void;
+  transform: (
+    fn: (target: T) => Promise<void> | void,
+  ) => Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
 }
 
 /**
@@ -26,13 +34,32 @@ export interface ModelRequestEvent {
   headers: Record<string, string>;
 }
 
+/** `session.hook("retry")` event (OpenCode 2.4). */
+export interface SessionRetryEvent {
+  readonly sessionID?: string;
+  readonly attempt?: number;
+  readonly model?: { readonly id?: string; readonly providerID?: string };
+  readonly error?: unknown;
+  readonly agent?: unknown;
+  decision: { retry: false } | { retry: true; delay: number };
+}
+
 export interface OpenCodeV2SessionHook {
   (
     name: "model.request",
     handler: (ev: ModelRequestEvent) => void | Promise<void>,
     options?: { providerID?: string },
-  ): unknown;
-  (name: string, handler: (...args: any[]) => any, options?: { providerID?: string }): unknown;
+  ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
+  (
+    name: "retry",
+    handler: (ev: SessionRetryEvent) => void | Promise<void>,
+    options?: { providerID?: string },
+  ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
+  (
+    name: string,
+    handler: (...args: any[]) => any,
+    options?: { providerID?: string },
+  ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
 }
 
 export interface OpenCodeV2SessionRegistry {
@@ -78,12 +105,14 @@ export interface OpenCodeV2PluginContext {
     hook: (
       name: "sdk" | "language",
       handler: (event: any) => Promise<void> | void,
-    ) => Promise<{ dispose(): void } | void> | void;
+    ) => Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
   };
   integration?: (
     | OpenCodeV2TransformRegistry
     | {
-        transform?: (transformer: (editor: any) => void) => void;
+        transform?: (
+          transformer: (editor: any) => void,
+        ) => Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
       }
   ) & { connection?: OpenCodeV2IntegrationConnection };
   location: OpenCodeV2PluginLocation;
@@ -91,5 +120,5 @@ export interface OpenCodeV2PluginContext {
 
 export interface OpenCodeV2PluginDefinition {
   id: string;
-  setup: (ctx: OpenCodeV2PluginContext) => Promise<void> | void;
+  setup: (ctx: OpenCodeV2PluginContext) => Promise<OpenCodeV2Cleanup | void> | OpenCodeV2Cleanup | void;
 }
