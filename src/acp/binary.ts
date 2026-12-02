@@ -38,8 +38,14 @@ async function isExecutable(file: string, platform: NodeJS.Platform): Promise<bo
   }
 }
 
+/**
+ * Only directly spawnable Windows executable extensions. Node >= 18.20.2 / 20.12.2 / 22+
+ * rejects `.cmd`/`.bat` (and other shell scripts) with EINVAL when `shell: true` is disabled.
+ */
+const DIRECT_WIN_EXTS = new Set([".exe", ".com"]);
+
 function windowsExtensions(env: NodeJS.ProcessEnv): string[] {
-  const raw = env.PATHEXT ?? env.Pathext ?? ".EXE;.CMD;.BAT;.COM";
+  const raw = env.PATHEXT ?? env.Pathext ?? "";
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of raw.split(";")) {
@@ -47,18 +53,18 @@ function windowsExtensions(env: NodeJS.ProcessEnv): string[] {
     if (!trimmed) continue;
     const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
     const lower = ext.toLowerCase();
-    if (seen.has(lower)) continue;
+    if (!DIRECT_WIN_EXTS.has(lower) || seen.has(lower)) continue;
     seen.add(lower);
     out.push(lower);
     if (ext !== lower) out.push(ext);
   }
-  return out;
+  return out.length > 0 ? out : [".exe", ".com"];
 }
 
 /**
  * OPENCODE_AGY_PATH wins when set and executable; otherwise `agy` is looked up
- * on PATH (with PATHEXT and standard install fallbacks on Windows). A
- * non-executable override falls back to the PATH lookup.
+ * on PATH (with directly spawnable PATHEXT binaries and standard install
+ * fallbacks on Windows). A non-executable override falls back to the PATH lookup.
  */
 export async function resolveAgyPath(
   env: NodeJS.ProcessEnv = process.env,
@@ -91,9 +97,10 @@ export async function resolveAgyPath(
         const candidate = path.join(entry, `agy${ext}`);
         if (await isExecutable(candidate, platform)) return candidate;
       }
+    } else {
+      const candidate = path.join(entry, "agy");
+      if (await isExecutable(candidate, platform)) return candidate;
     }
-    const candidate = path.join(entry, "agy");
-    if (await isExecutable(candidate, platform)) return candidate;
   }
 
   if (isWin) {
