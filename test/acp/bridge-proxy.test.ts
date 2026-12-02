@@ -159,4 +159,196 @@ describe("bridge-proxy", () => {
     for (const s of specs) expect(s.startsWith("node:")).toBe(true);
     expect(src).not.toMatch(/require\(/);
   });
+
+  it("serializes initialize handshake for pipelined burst without sleep", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    const bridge = await McpBridge.start({
+      tools: [{ name: "ping", inputSchema: { type: "object" } }],
+      pending,
+    });
+    cleanup.push(() => bridge.close());
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: bridge.url, AGY_ACP_BRIDGE_TOKEN: bridge.token }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(async () => void child.kill());
+
+    const replies: Array<{ id?: number; result?: any; error?: any }> = [];
+    let buf = "";
+    const twoReplies = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for 2 replies, got ${replies.length}`)), 2000);
+      child.stdout.on("data", (chunk) => {
+        buf += String(chunk);
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) replies.push(JSON.parse(line));
+          if (replies.length >= 2) {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+    });
+
+    const burst =
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "x", version: "1" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ]
+        .map((m) => JSON.stringify(m))
+        .join("\n") + "\n";
+    child.stdin.write(burst);
+
+    await twoReplies;
+    expect(replies.map((r) => r.id)).toEqual([1, 2]);
+    const initReply = replies[0];
+    const listReply = replies[1];
+    expect(initReply?.error).toBeUndefined();
+    expect(initReply?.result).toBeDefined();
+    expect(listReply?.error).toBeUndefined();
+    expect(listReply?.result?.tools?.map((t: { name: string }) => t.name)).toEqual(["ping"]);
+  });
+
+  it("executes concurrent tools/call requests in parallel without deadlocking", async () => {
+    const claimed: string[] = [];
+    let resolveBoth!: () => void;
+    const bothClaimed = new Promise<void>((r) => (resolveBoth = r));
+    const pending = new PendingTools({
+      softTimeoutMs: null,
+      onClaim: (id) => {
+        claimed.push(id);
+        if (claimed.length === 2) resolveBoth();
+      },
+    });
+    const bridge = await McpBridge.start({
+      tools: [{ name: "read", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
+      pending,
+    });
+    cleanup.push(async () => {
+      pending.rejectAll("cleanup");
+      await bridge.close();
+    });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [proxy],
+      env: env({ AGY_ACP_BRIDGE_URL: bridge.url, AGY_ACP_BRIDGE_TOKEN: bridge.token }),
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "t", version: "1" });
+    await client.connect(transport);
+    cleanup.push(() => client.close());
+
+    pending.expect({ callId: "c1", toolName: "read", input: { path: "a" } });
+    pending.expect({ callId: "c2", toolName: "read", input: { path: "b" } });
+
+    const p1 = client.callTool({ name: "read", arguments: { path: "a" } });
+    const p2 = client.callTool({ name: "read", arguments: { path: "b" } });
+
+    let parallelTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        bothClaimed,
+        new Promise<never>((_, rej) => {
+          parallelTimer = setTimeout(() => rej(new Error("concurrent tools/call serialized or deadlocked")), 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(parallelTimer);
+    }
+
+    const firstPayload = `first:${"a".repeat(65536)}`;
+    const secondPayload = `second:${"b".repeat(65536)}`;
+    pending.resolve("c2", { text: secondPayload, isError: false });
+    pending.resolve("c1", { text: firstPayload, isError: false });
+
+    const [r1, r2]: any = await Promise.all([p1, p2]);
+    expect(claimed.sort()).toEqual(["c1", "c2"]);
+    expect(r1.content[0].text).toBe(firstPayload);
+    expect(r2.content[0].text).toBe(secondPayload);
+  });
+
+  it("aborts in-flight tools/call and exits 0 within 1s on stdin EOF", async () => {
+    let markClaimed!: () => void;
+    const claimed = new Promise<void>((r) => (markClaimed = r));
+    const pending = new PendingTools({
+      softTimeoutMs: null,
+      onClaim: () => markClaimed(),
+    });
+    const bridge = await McpBridge.start({
+      tools: [{ name: "slow", inputSchema: { type: "object" } }],
+      pending,
+    });
+    cleanup.push(async () => {
+      pending.rejectAll("cleanup");
+      await bridge.close();
+    });
+
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: bridge.url, AGY_ACP_BRIDGE_TOKEN: bridge.token }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(async () => void child.kill());
+
+    let err = "";
+    child.stderr.on("data", (d) => (err += String(d)));
+
+    const initDone = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for initialize")), 2000);
+      let buf = "";
+      const onData = (chunk: Buffer) => {
+        buf += String(chunk);
+        if (buf.includes("\n")) {
+          clearTimeout(timer);
+          child.stdout.off("data", onData);
+          resolve();
+        }
+      };
+      child.stdout.on("data", onData);
+    });
+
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "x", version: "1" } },
+      }) + "\n",
+    );
+    await initDone;
+
+    pending.expect({ callId: "s1", toolName: "slow", input: {} });
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    child.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow", arguments: {} } }) + "\n",
+    );
+    await claimed;
+
+    const started = Date.now();
+    child.stdin.end();
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    let code: number | null;
+    try {
+      code = await Promise.race([
+        new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c))),
+        new Promise<never>((_, reject) => {
+          exitTimer = setTimeout(() => reject(new Error("proxy did not exit within 1s")), 1000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(exitTimer);
+    }
+    expect(code).toBe(0);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(err).toBe("");
+  });
 });

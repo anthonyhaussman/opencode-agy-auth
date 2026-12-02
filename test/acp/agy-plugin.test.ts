@@ -13,6 +13,7 @@ import {
   createAgyPluginInstaller,
   ensureAgyPlugin,
   materializeAgyPlugin,
+  parsePluginListState,
   type AgyPluginStamp,
 } from "../../src/acp/agy-plugin";
 
@@ -93,6 +94,7 @@ describe("template", () => {
     const dir = agyPluginTemplateDir();
     const plugin = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
     expect(plugin.name).toBe("opencode-bridge");
+    expect(AGY_PLUGIN_VERSION).toBe("1.0.2");
     expect(plugin.version).toBe(AGY_PLUGIN_VERSION);
 
     const md = fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8");
@@ -181,6 +183,32 @@ describe("bridgeLaunchEnv", () => {
 
   it("needs no env under node", () => {
     expect(bridgeLaunchEnv({ node: "24.0.0" })).toBeUndefined();
+  });
+});
+
+describe("parsePluginListState", () => {
+  it("detects enabled bullet entry", () => {
+    expect(parsePluginListState("Installed plugins:\n- opencode-bridge (enabled, 1.0.2)\n")).toBe("enabled");
+  });
+
+  it("detects disabled bullet entry", () => {
+    expect(parsePluginListState("Installed plugins:\n- opencode-bridge (disabled, 1.0.2)\n")).toBe("disabled");
+  });
+
+  it("detects bare plugin name as enabled", () => {
+    expect(parsePluginListState("opencode-bridge\n")).toBe("enabled");
+  });
+
+  it("handles asterisk bullet, parens without space, CRLF, and uppercase DISABLED", () => {
+    expect(parsePluginListState("  * opencode-bridge(DISABLED, 1.0.2)\r\n")).toBe("disabled");
+  });
+
+  it("does not match plugin names that only share a prefix", () => {
+    expect(parsePluginListState("- opencode-bridge-other (enabled, 1.0.0)\n")).toBe("missing");
+  });
+
+  it("returns missing on empty output", () => {
+    expect(parsePluginListState("")).toBe("missing");
   });
 });
 
@@ -304,5 +332,47 @@ describe("ensureAgyPlugin", () => {
     const bad: ExecFn = (file, args, opts) =>
       args[1] === "install" ? Promise.reject(new Error("spawn ENOENT")) : exec(file, args, opts);
     await expect(ensureAgyPlugin({ ...base(), exec: bad })).rejects.toThrow(/spawn ENOENT/);
+  });
+
+  it("enables_disabled_plugin_when_up_to_date", async () => {
+    const first = await ensureAgyPlugin(base());
+    const calls: string[][] = [];
+    const customExec: ExecFn = async (file, args, opts) => {
+      calls.push([...args]);
+      if (args[1] === "list") {
+        return { stdout: `Installed plugins:\n- opencode-bridge (disabled, ${AGY_PLUGIN_VERSION})\n`, stderr: "" };
+      }
+      if (args[1] === "enable") {
+        return { stdout: "", stderr: "" };
+      }
+      return exec(file, args, opts);
+    };
+    const r = await ensureAgyPlugin({ ...base(), exec: customExec });
+    expect(r).toEqual({ status: "updated", dir: first.dir, version: AGY_PLUGIN_VERSION });
+    expect(calls).toEqual([
+      ["plugin", "list"],
+      ["plugin", "enable", "opencode-bridge"],
+    ]);
+  });
+
+  it("reinstalls_disabled_plugin_when_enable_fails", async () => {
+    await ensureAgyPlugin(base());
+    const calls: string[][] = [];
+    const customExec: ExecFn = async (file, args, opts) => {
+      calls.push([...args]);
+      if (args[1] === "list") {
+        return { stdout: `- opencode-bridge (disabled, ${AGY_PLUGIN_VERSION})\n`, stderr: "" };
+      }
+      if (args[1] === "enable") {
+        throw new Error("open /plugin in the interactive CLI");
+      }
+      return exec(file, args, opts);
+    };
+    const r = await ensureAgyPlugin({ ...base(), exec: customExec });
+    expect(r.status).toBe("updated");
+    expect(calls.map((c) => c[1])).toEqual(["list", "enable", "uninstall", "install"]);
+    expect(calls[1]).toEqual(["plugin", "enable", "opencode-bridge"]);
+    expect(calls[2]).toEqual(["plugin", "uninstall", "opencode-bridge"]);
+    expect(calls[3]).toEqual(["plugin", "install", r.dir]);
   });
 });
