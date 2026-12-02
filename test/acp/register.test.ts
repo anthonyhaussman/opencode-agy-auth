@@ -1077,6 +1077,147 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(rec.reload).not.toHaveBeenCalled();
   });
 
+  it("does not mutate status, resolve auth, or call listModels when probe settles after dispose", async () => {
+    const { ctx, rec } = fakeCtx();
+    const activeSpy = vi.spyOn(ctx.integration.connection, "active");
+    let resolveProbe!: (p: AgyProbe) => void;
+    const probe = vi.fn(() => new Promise<AgyProbe>((r) => (resolveProbe = r)));
+    const listModels = vi.fn(async () => ({ models: [{ modelId: "m1" }], recognized: true }));
+    const log = vi.fn();
+
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe,
+      installer: async () => {},
+      store: new SessionStore(path.join(dir, "sessions.json")),
+      pool: new AgyProcessPool(),
+      log,
+      listModels,
+      modelsStartupWaitMs: 0,
+    });
+    expect(reg.status()).toEqual({ status: "checking" });
+    log.mockClear();
+
+    await reg.dispose();
+    resolveProbe(ready());
+    await reg.ready;
+    await reg.modelsReady;
+
+    expect(listModels).not.toHaveBeenCalled();
+    expect(activeSpy).not.toHaveBeenCalled();
+    expect(reg.status()).toEqual({ status: "checking" });
+    expect(rec.statusCalls).toEqual([]);
+    expect(log).not.toHaveBeenCalled();
+    expect(rec.reload).not.toHaveBeenCalled();
+
+    reg.deps.onAuthStatus?.("late auth failure");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(reg.status()).toEqual({ status: "checking" });
+    expect(rec.statusCalls).toEqual([]);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("does not log status warning when a failing probe settles after dispose", async () => {
+    const { ctx } = fakeCtx();
+    let resolveProbe!: (p: AgyProbe) => void;
+    const probe = vi.fn(() => new Promise<AgyProbe>((r) => (resolveProbe = r)));
+    const log = vi.fn();
+
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe,
+      installer: async () => {},
+      store: new SessionStore(path.join(dir, "sessions.json")),
+      pool: new AgyProcessPool(),
+      log,
+      listModels: vi.fn(async () => ({ models: [], recognized: true })),
+      modelsStartupWaitMs: 0,
+    });
+    log.mockClear();
+
+    await reg.dispose();
+    resolveProbe({ status: "missing" });
+    await reg.ready;
+    await reg.modelsReady;
+
+    expect(reg.status()).toEqual({ status: "checking" });
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("skips listModels if disposed during resolveAuth and suppresses post-dispose listModels warnings", async () => {
+    // Disposed while resolveAuth is pending -> listModels must not run.
+    {
+      const { ctx } = fakeCtx();
+      let resolveActive!: (v: any) => void;
+      ctx.integration.connection.active = vi.fn(() => new Promise((r) => (resolveActive = r)));
+      const listModels = vi.fn(async () => ({ models: [], recognized: true }));
+      const reg = await register(ctx, { listModels });
+      await vi.waitFor(() => expect(ctx.integration.connection.active).toHaveBeenCalledTimes(1));
+
+      await reg.dispose();
+      resolveActive(undefined);
+      await reg.modelsReady;
+      expect(listModels).not.toHaveBeenCalled();
+    }
+
+    // Disposed while listModels is pending -> unrecognized or rejecting result logs no warning.
+    for (const outcome of ["unrecognized", "reject"] as const) {
+      const { ctx } = fakeCtx();
+      const log = vi.fn();
+      let resolveList!: (v: { models: any[]; recognized: boolean }) => void;
+      let rejectList!: (e: Error) => void;
+      const listModels = vi.fn(
+        () =>
+          new Promise<{ models: any[]; recognized: boolean }>((res, rej) => {
+            resolveList = res;
+            rejectList = rej;
+          }),
+      );
+      const reg = await register(ctx, { listModels, log });
+      await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(1));
+      log.mockClear();
+
+      await reg.dispose();
+      if (outcome === "unrecognized") resolveList({ models: [], recognized: false });
+      else rejectList(new Error("late failure"));
+      await reg.modelsReady;
+      expect(log).not.toHaveBeenCalled();
+    }
+  });
+
+  it("memoizes concurrent dispose() calls until teardown finishes and runs disposers once", async () => {
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    let releaseDisposer!: () => void;
+    const disposerGate = new Promise<void>((resolve) => {
+      releaseDisposer = resolve;
+    });
+    const catalogDispose = vi.fn(() => disposerGate);
+
+    const { ctx } = fakeCtx();
+    ctx.catalog.transform = vi.fn(async () => ({ dispose: catalogDispose }));
+
+    const reg = await register(ctx, { pool });
+    let firstDone = false;
+    let secondDone = false;
+    const first = reg.dispose().then(() => {
+      firstDone = true;
+    });
+    const second = reg.dispose().then(() => {
+      secondDone = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+    expect(disposeAll).not.toHaveBeenCalled();
+
+    releaseDisposer();
+    await Promise.all([first, second]);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(catalogDispose).toHaveBeenCalledTimes(1);
+    expect(disposeAll).toHaveBeenCalledTimes(1);
+  });
+
   it("uses default deps when no overrides are given", async () => {
     const { ctx } = fakeCtx();
     const reg = await registerAgyAcpProvider(ctx, { probe: async () => ({ status: "missing" }) });

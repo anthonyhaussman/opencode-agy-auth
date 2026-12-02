@@ -249,6 +249,8 @@ describe("isPathInside", () => {
     expect(isPathInside(base, `${base}\\`, "win32")).toBe(false);
     expect(isPathInside(base, `${base}\\\\`, "win32")).toBe(false);
     expect(isPathInside("C:\\", "C:\\", "win32")).toBe(false);
+    expect(isPathInside("\\", "\\\\server\\share\\x", "win32")).toBe(false);
+    expect(isPathInside("\\", "\\x", "win32")).toBe(true);
     expect(isPathInside(base, "D:\\Users\\Alice\\AppData\\Local\\opencode\\tool-output\\x.txt", "win32")).toBe(false);
     expect(isPathInside(base, `${base}\\..\\secret.txt`, "win32")).toBe(false);
   });

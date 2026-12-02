@@ -363,6 +363,43 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(false);
   });
 
+  it("uses distinct part ids when a follow-up turn runs after draining a resumed turn", async () => {
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+          notifyAfter: [chunk("thinking...", "agent_thought_chunk"), chunk("waiting")],
+          reply: END,
+        },
+        {
+          expect: "session/prompt",
+          notify: [chunk("next thought", "agent_thought_chunk"), chunk("thanks")],
+          reply: END,
+        },
+      ],
+      { deps: { softTimeoutMs: 20 } },
+    );
+    const history = [user("read a")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => bridgeTexts(h)[0] === STILL_RUNNING_TEXT);
+
+    const second = await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "late A")], { tools: [READ_TOOL] }),
+    );
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    const startIds = second
+      .filter((p) => p.type === "text-start" || p.type === "reasoning-start")
+      .map((p: any) => p.id);
+    expect(startIds).toHaveLength(4);
+    expect(new Set(startIds).size).toBe(startIds.length);
+  });
+
   it("late tool-result images reach agy as image blocks", async () => {
     const h = harness(
       [
@@ -898,9 +935,12 @@ describe("AgyAcpLanguageModel", () => {
     let pending: Promise<LanguageModelV3StreamPart[]> | undefined;
     extraCleanup.push(async () => {
       open();
-      disposeSpy.mockRestore();
-      if (pending) await pending;
-      if (disposeDone) await disposeDone;
+      try {
+        if (pending) await pending;
+        if (disposeDone) await disposeDone;
+      } finally {
+        disposeSpy.mockRestore();
+      }
     });
 
     const ac = new AbortController();
@@ -923,6 +963,55 @@ describe("AgyAcpLanguageModel", () => {
     expect(lateLive!.dead).toBe(true);
     await expect(fetch(lateLive!.bridge.url, { method: "POST" })).rejects.toThrow();
     expect(h.recv("session/prompt")).toHaveLength(0);
+  });
+
+  it("swallows a rejection when late throwaway disposal fails after abort", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const ensurePlugin = vi.fn(() => gate);
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK, CLOSE], {
+      deps: { ensurePlugin, bridgeConnectTimeoutMs: 1 },
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    let disposeAttempted!: () => void;
+    const disposeSeen = new Promise<void>((resolve) => {
+      disposeAttempted = resolve;
+    });
+    const origDispose = LiveSession.prototype.dispose;
+    const disposeSpy = vi.spyOn(LiveSession.prototype, "dispose").mockImplementation(async function (this: LiveSession) {
+      await origDispose.call(this);
+      disposeAttempted();
+      throw new Error("late dispose failed");
+    });
+
+    let pending: Promise<LanguageModelV3StreamPart[]> | undefined;
+    extraCleanup.push(async () => {
+      open();
+      try {
+        if (pending) await pending;
+      } finally {
+        disposeSpy.mockRestore();
+        process.off("unhandledRejection", onUnhandled);
+      }
+    });
+
+    const ac = new AbortController();
+    pending = run(h, opts([user("hello")], { abortSignal: ac.signal }, ""));
+    await waitFor(() => ensurePlugin.mock.calls.length === 1);
+    ac.abort(new Error("abort startup"));
+
+    const parts = await pending;
+    expect(errorsOf(parts).map((e) => e.error.message)).toEqual(["abort startup"]);
+
+    open();
+    await disposeSeen;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(unhandled).toEqual([]);
   });
 
   it("aborting a throwaway call while auth is in flight errors without starting agy", async () => {
@@ -1263,6 +1352,28 @@ describe("AgyAcpLanguageModel", () => {
     await turn.done;
     await waitFor(() => permissionReplies(h).length === 2);
     expect(h.deps.log).toHaveBeenCalledWith("warn", "agy-acp: rejected agy tool (unknown) (call t1)");
+  });
+
+  it("openSession clears agySessionId, record, and resumed when newSession fails", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      PROMPT_OK,
+      CLOSE,
+      { expect: "session/new", error: { code: -32603, message: "newSession failed" } },
+    ]);
+    await run(h, opts([user("first")]));
+    const live = h.deps.pool.get("ses-1")!;
+    live.resumed = true;
+    expect(live.agySessionId).toBe("s1");
+    expect(live.record).toBeDefined();
+
+    await expect(live.openSession()).rejects.toThrow("newSession failed");
+    expect(h.recv("session/close")).toHaveLength(1);
+    expect(live.agySessionId).toBeUndefined();
+    expect(live.record).toBeUndefined();
+    expect(live.resumed).toBe(false);
   });
 
   it("resumes the stored agy session when the process died while idle", async () => {

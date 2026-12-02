@@ -59,7 +59,7 @@ async function send(message) {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     };
-    if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+    if (sessionId && message?.method !== "initialize") headers["Mcp-Session-Id"] = sessionId;
     const res = await fetch(url, {
       method: "POST",
       headers,

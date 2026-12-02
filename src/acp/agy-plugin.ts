@@ -45,7 +45,7 @@ export function parsePluginListState(
     if (!line.startsWith(name)) continue;
     const next = line[name.length];
     if (next !== undefined && !/[\s(]/.test(next)) continue;
-    return /\bdisabled\b/i.test(line) ? "disabled" : "enabled";
+    return /\bdisabled\b/i.test(line.slice(name.length)) ? "disabled" : "enabled";
   }
   return "missing";
 }

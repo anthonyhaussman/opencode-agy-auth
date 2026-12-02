@@ -212,11 +212,13 @@ export class LiveSession implements PoolEntry {
     this.callOrder.length = 0;
     this.pending.rejectAll(CANCELLED_TEXT);
     this.pending.takeLateResults();
-    if (this.agySessionId) await this.proc.closeSession(this.agySessionId);
-    const res = await this.proc.newSession(this.config.session);
-    this.agySessionId = res.sessionId;
+    const prev = this.agySessionId;
+    this.agySessionId = undefined;
     this.record = undefined;
     this.resumed = false;
+    if (prev) await this.proc.closeSession(prev);
+    const res = await this.proc.newSession(this.config.session);
+    this.agySessionId = res.sessionId;
     return res.models;
   }
 
