@@ -1,13 +1,13 @@
 import { execFile } from "node:child_process";
-import { access, constants as fsConstants } from "node:fs/promises";
+import { access, constants as fsConstants, stat } from "node:fs/promises";
 import path from "node:path";
-import { MIN_AGY_VERSION } from "./constants";
+import { MIN_AGY_VERSION, MODELS_EXEC_TIMEOUT_MS } from "./constants";
 import type { AcpModelInfo } from "./process";
 
 export type ExecFn = (
   file: string,
   args: string[],
-  opts?: { env?: NodeJS.ProcessEnv },
+  opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type AgyProbe =
@@ -27,38 +27,98 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-async function isExecutable(file: string): Promise<boolean> {
+async function isExecutable(file: string, platform: NodeJS.Platform): Promise<boolean> {
   try {
-    await access(file, fsConstants.X_OK);
+    const info = await stat(file);
+    if (!info.isFile()) return false;
+    await access(file, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;
   }
 }
 
+function windowsExtensions(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.PATHEXT ?? env.Pathext ?? ".EXE;.CMD;.BAT;.COM";
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+    const lower = ext.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(lower);
+    if (ext !== lower) out.push(ext);
+  }
+  return out;
+}
+
 /**
  * OPENCODE_AGY_PATH wins when set and executable; otherwise `agy` is looked up
- * on PATH. A non-executable override falls back to the PATH lookup.
+ * on PATH (with PATHEXT and standard install fallbacks on Windows). A
+ * non-executable override falls back to the PATH lookup.
  */
 export async function resolveAgyPath(
   env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string | null> {
+  const isWin = platform === "win32";
+  const exts = isWin ? windowsExtensions(env) : [];
+
   const override = env.OPENCODE_AGY_PATH;
-  if (override && (await isExecutable(override))) return override;
-  for (const entry of (env.PATH ?? "").split(path.delimiter)) {
-    if (!entry) continue;
-    const candidate = path.join(entry, "agy");
-    if (await isExecutable(candidate)) return candidate;
+  if (override) {
+    if (await isExecutable(override, platform)) return override;
+    if (isWin) {
+      const lowerOverride = override.toLowerCase();
+      if (!exts.some((ext) => lowerOverride.endsWith(ext.toLowerCase()))) {
+        for (const ext of exts) {
+          const candidate = `${override}${ext}`;
+          if (await isExecutable(candidate, platform)) return candidate;
+        }
+      }
+    }
   }
+
+  const rawPath = isWin ? (env.PATH ?? env.Path ?? "") : (env.PATH ?? "");
+  const delimiter = isWin ? ";" : path.delimiter;
+  for (const rawEntry of rawPath.split(delimiter)) {
+    const entry = isWin ? rawEntry.replace(/^"|"$/g, "") : rawEntry;
+    if (!entry) continue;
+    if (isWin) {
+      for (const ext of exts) {
+        const candidate = path.join(entry, `agy${ext}`);
+        if (await isExecutable(candidate, platform)) return candidate;
+      }
+    }
+    const candidate = path.join(entry, "agy");
+    if (await isExecutable(candidate, platform)) return candidate;
+  }
+
+  if (isWin) {
+    const fallbacks: string[] = [];
+    if (env.LOCALAPPDATA) fallbacks.push(path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"));
+    if (env.USERPROFILE) fallbacks.push(path.join(env.USERPROFILE, ".local", "bin", "agy.exe"));
+    for (const candidate of fallbacks) {
+      if (await isExecutable(candidate, platform)) return candidate;
+    }
+  }
+
   return null;
 }
 
 export const defaultExec: ExecFn = (file, args, opts) =>
   new Promise((resolve, reject) => {
-    execFile(file, args, { env: opts?.env, timeout: 10_000 }, (error, stdout, stderr) => {
-      if (error) reject(error);
-      else resolve({ stdout: String(stdout), stderr: String(stderr) });
-    });
+    execFile(
+      file,
+      args,
+      { env: opts?.env, timeout: opts?.timeoutMs ?? 10_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        if (error) reject(error);
+        else resolve({ stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
   });
 
 export async function probeAgy(
@@ -131,7 +191,10 @@ export async function listAgyModels(
   env: NodeJS.ProcessEnv,
   exec: ExecFn = defaultExec,
 ): Promise<{ models: AcpModelInfo[]; recognized: boolean }> {
-  const { stdout } = await exec(agyPath, ["--output-format", "stream-json", "models"], { env });
+  const { stdout } = await exec(agyPath, ["--output-format", "stream-json", "models"], {
+    env,
+    timeoutMs: MODELS_EXEC_TIMEOUT_MS,
+  });
   const models = parseAgyModelsOutput(stdout);
   return models ? { models, recognized: true } : { models: [], recognized: false };
 }

@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import {
   AGY_ADC_ENV,
   AGY_API_KEY_ENV,
@@ -123,6 +126,28 @@ function sessionParams(p: NewSessionParams): Record<string, unknown> {
 const STDERR_TAIL_BYTES = 4096;
 const KILL_GRACE_MS = 2000;
 
+export function readPackageVersion(fromUrl: string = import.meta.url): string {
+  try {
+    let dir = path.dirname(fileURLToPath(fromUrl));
+    for (let i = 0; i <= 4; i++) {
+      try {
+        const parsed = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")) as { version?: unknown };
+        if (typeof parsed?.version === "string" && parsed.version.trim()) return parsed.version.trim();
+      } catch {
+        // Walk up to the parent directory.
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // Invalid module URL; fall back to default version.
+  }
+  return "0.0.0";
+}
+
+const CLIENT_VERSION = readPackageVersion();
+
 /** Returns a copy of `base` carrying the credential agy should use for `authMethod`. */
 export function applyAgyAuthEnv(
   base: NodeJS.ProcessEnv,
@@ -199,6 +224,7 @@ export class AgyAcpProcess {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
 
     // Opt-in diagnostics (AGY_ACP_DEBUG=1). Never logs the environment; known secrets are redacted.
@@ -258,7 +284,7 @@ export class AgyAcpProcess {
         proc.initializeResult = await conn.request<AcpInitializeResult>("initialize", {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: "opencode-agy-acp", version: "0" },
+          clientInfo: { name: "opencode-agy-acp", version: CLIENT_VERSION },
         });
         if (opts.authMethod) await conn.request("authenticate", { methodId: opts.authMethod });
       })();
