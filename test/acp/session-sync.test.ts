@@ -75,6 +75,20 @@ describe("hashMessage / fingerprintOf", () => {
     expect(fingerprintOf("s", [t1, t2], A, "m2")).not.toBe(base);
     expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" }, "m")).not.toBe(base);
   });
+
+  it("fingerprint includes cwd when provided and matches omitted vs undefined", () => {
+    const t1 = { name: "a", inputSchema: {} };
+    const A = { method: "api", identity: "x" };
+    const omitted = fingerprintOf("s", [t1], A, "m");
+    const explicitUndefined = fingerprintOf("s", [t1], A, "m", undefined);
+    const dirA = fingerprintOf("s", [t1], A, "m", "/tmp/dir-a");
+    const dirB = fingerprintOf("s", [t1], A, "m", "/tmp/dir-b");
+
+    expect(explicitUndefined).toBe(omitted);
+    expect(dirA).not.toBe(omitted);
+    expect(dirB).not.toBe(dirA);
+    expect(fingerprintOf("s", [t1], A, "m", "/tmp/dir-a")).toBe(dirA);
+  });
 });
 
 describe("renderCheckpoint / renderToolIndex", () => {

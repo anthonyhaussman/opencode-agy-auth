@@ -65,6 +65,22 @@ export interface OpenCodeV2SessionHook {
 export interface OpenCodeV2SessionRegistry {
   hook: OpenCodeV2SessionHook;
   prompt?: (input: any) => Promise<any> | any;
+  get?: (input: { sessionID: string }) =>
+    | Promise<{ location?: { directory?: string } } | undefined>
+    | { location?: { directory?: string } }
+    | undefined;
+}
+
+export interface OpenCodeV2Event {
+  type: string;
+  data?: any;
+}
+
+export interface OpenCodeV2EventRegistry {
+  subscribe?: (options?: {
+    types?: string[];
+    signal?: AbortSignal;
+  }) => AsyncIterable<OpenCodeV2Event> | Promise<AsyncIterable<OpenCodeV2Event>>;
 }
 
 export interface OpenCodeV2PluginLocation {
@@ -101,6 +117,7 @@ export interface OpenCodeV2PluginContext {
   tool: OpenCodeV2TransformRegistry;
   command: OpenCodeV2TransformRegistry;
   session: OpenCodeV2SessionRegistry;
+  event?: OpenCodeV2EventRegistry;
   aisdk?: {
     hook: (
       name: "sdk" | "language",

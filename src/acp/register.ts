@@ -35,6 +35,13 @@ export interface AgyAcpRegistration {
 }
 
 const PLUGIN_NOTICE_TITLE = "agy plugin installed";
+const EVENT_TYPES = [
+  "session.deleted",
+  "session.moved",
+  "credential.switched",
+  "credential.updated",
+  "location.shutdown",
+];
 
 function defaultLog(level: "info" | "warn" | "error", msg: string): void {
   console[level](`[Agy ACP] ${msg}`);
@@ -91,6 +98,7 @@ export async function registerAgyAcpProvider(
   // After dispose, late results (probe, discovery, or session/new) never touch status or the catalog.
   let disposed = false;
   const installers = new Map<string, () => Promise<void>>();
+  const sessionCwds = new Map<string, string>();
 
   const setStatus = (next: AgyAcpStatus) => {
     if (disposed) return;
@@ -179,6 +187,22 @@ export async function registerAgyAcpProvider(
     store: depOverrides.store ?? new SessionStore(),
     agyPath: "agy",
     cwd: depOverrides.cwd ?? ctx.location?.directory ?? ctx.location?.root ?? process.cwd(),
+    resolveCwd: async (sessionID: string) => {
+      const cached = sessionCwds.get(sessionID);
+      if (cached !== undefined) return cached;
+      if (typeof ctx.session?.get !== "function") return undefined;
+      try {
+        const info = await ctx.session.get({ sessionID });
+        const dir = info?.location?.directory;
+        if (typeof dir === "string" && dir.length > 0) {
+          if (!disposed) sessionCwds.set(sessionID, dir);
+          return dir;
+        }
+      } catch {
+        // Fall back to workspace cwd when session lookup fails.
+      }
+      return undefined;
+    },
     env,
     log,
     auth: async () => {
@@ -233,6 +257,7 @@ export async function registerAgyAcpProvider(
       }
     }
     await deps.pool.disposeAll();
+    sessionCwds.clear();
   };
 
   const handle: AgyAcpRegistration = {
@@ -294,6 +319,75 @@ export async function registerAgyAcpProvider(
   } catch (error) {
     await handle.dispose();
     throw error;
+  }
+
+  if (typeof ctx.event?.subscribe === "function") {
+    const ac = new AbortController();
+    try {
+      const stream = await ctx.event.subscribe({ types: [...EVENT_TYPES], signal: ac.signal });
+      const iter = stream[Symbol.asyncIterator]();
+      track({
+        dispose: async () => {
+          ac.abort();
+          try {
+            await iter.return?.();
+          } catch {
+            // Ignore iterator shutdown errors during dispose.
+          }
+        },
+      });
+      const consumeEvents = async () => {
+        try {
+          while (!disposed && !ac.signal.aborted) {
+            const next = await iter.next();
+            if (next.done || disposed || ac.signal.aborted) break;
+            const ev = next.value;
+            try {
+              if (ev?.type === "session.deleted") {
+                const sessionID = ev.data?.sessionID;
+                if (typeof sessionID === "string" && sessionID.length > 0) {
+                  sessionCwds.delete(sessionID);
+                  await deps.pool.release(sessionID);
+                  await deps.store.delete(sessionID).catch(() => {});
+                }
+              } else if (ev?.type === "session.moved") {
+                const sessionID = ev.data?.sessionID;
+                if (typeof sessionID === "string" && sessionID.length > 0) {
+                  const dir = ev.data?.location?.directory;
+                  if (typeof dir === "string" && dir.length > 0) sessionCwds.set(sessionID, dir);
+                  else sessionCwds.delete(sessionID);
+                  await deps.pool.release(sessionID);
+                  await deps.store.delete(sessionID).catch(() => {});
+                }
+              } else if (ev?.type === "credential.switched" || ev?.type === "credential.updated") {
+                if (ev.data?.integrationID === AGY_ACP_PROVIDER_ID) {
+                  probing = runProbe();
+                  void discover();
+                }
+              } else if (ev?.type === "location.shutdown") {
+                void handle.dispose();
+                break;
+              }
+            } catch (error) {
+              if (!disposed) {
+                log(
+                  "warn",
+                  `agy-acp: event ${ev?.type ?? "unknown"} failed: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }
+          }
+        } catch (error) {
+          if (!disposed && !ac.signal.aborted) {
+            log("warn", `agy-acp: event stream failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      };
+      void consumeEvents();
+    } catch (error) {
+      ac.abort();
+      log("warn", `agy-acp: event subscription failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   // Hosts resolve `opencode run -m` and default models right after setup, so give

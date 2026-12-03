@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -1455,6 +1455,77 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/cancel")).toHaveLength(1);
     expect(bridgeTexts(h)).toEqual([CANCELLED_TEXT]);
     expect(promptTexts(h)[1]).toEqual(["never mind"]);
+  });
+
+  it("resolves per-session cwd via resolveCwd for both child process cwd and session/new cwd", async () => {
+    const sessionDir = mkdtempSync(path.join(os.tmpdir(), "agy-lm-cwd-"));
+    const resolveCwd = vi.fn(async (id: string) => (id === "ses-cwd" ? sessionDir : undefined));
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK], { deps: { resolveCwd } });
+
+    const parts = await run(h, opts([user("hi")], {}, "ses-cwd"));
+    expect(errorsOf(parts)).toEqual([]);
+    expect(resolveCwd).toHaveBeenCalledWith("ses-cwd");
+    expect(h.starts()[0].cwd).toBe(realpathSync(sessionDir));
+    expect(h.recv("session/new")[0].message.params.cwd).toBe(sessionDir);
+  });
+
+  it("replaces the live session and checkpoints history when resolveCwd changes for the same session", async () => {
+    const dirA = mkdtempSync(path.join(os.tmpdir(), "agy-lm-move-a-"));
+    const dirB = mkdtempSync(path.join(os.tmpdir(), "agy-lm-move-b-"));
+    let currentDir = dirA;
+    const h = harness(
+      {
+        runs: [
+          [INIT, AUTH, NEW, PROMPT_OK],
+          [
+            INIT,
+            AUTH,
+            { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+            { expect: "session/prompt", notify: [chunk("ok", "agent_message_chunk", "s2")], reply: END },
+          ],
+        ],
+      } as never,
+      { deps: { resolveCwd: async () => currentDir } },
+    );
+
+    const first = await run(h, opts([user("first")], {}, "ses-move"));
+    expect(errorsOf(first)).toEqual([]);
+    expect(h.starts()).toHaveLength(1);
+    expect(h.starts()[0].cwd).toBe(realpathSync(dirA));
+    expect(h.recv("session/new")[0].message.params.cwd).toBe(dirA);
+
+    currentDir = dirB;
+    const second = await run(
+      h,
+      opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("second")], {}, "ses-move"),
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(h.starts()).toHaveLength(2);
+    expect(h.starts()[1].cwd).toBe(realpathSync(dirB));
+    expect(h.recv("session/new")[1].message.params.cwd).toBe(dirB);
+    const prompts = promptTexts(h);
+    expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
+    expect(prompts[1]![1]).toBe("second");
+    expect((await h.deps.store.get("ses-move"))!.agySessionId).toBe("s2");
+  });
+
+  it("falls back to deps.cwd when resolveCwd returns empty or rejects", async () => {
+    const resolveCwd = vi
+      .fn<() => Promise<string | undefined>>()
+      .mockResolvedValueOnce("")
+      .mockRejectedValueOnce(new Error("lookup failed"));
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK], { deps: { resolveCwd } });
+
+    const first = await run(h, opts([user("first")], {}, "ses-fallback-1"));
+    expect(errorsOf(first)).toEqual([]);
+    expect(h.starts()[0].cwd).toBe(realpathSync(h.dir));
+    expect(h.recv("session/new")[0].message.params.cwd).toBe(h.dir);
+
+    const second = await run(h, opts([user("second")], {}, "ses-fallback-2"));
+    expect(errorsOf(second)).toEqual([]);
+    expect(h.starts()[1].cwd).toBe(realpathSync(h.dir));
+    expect(h.recv("session/new")[1].message.params.cwd).toBe(h.dir);
+    expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("lookup failed"));
   });
 });
 

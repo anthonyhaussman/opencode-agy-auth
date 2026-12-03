@@ -38,7 +38,7 @@ for (const key of ENV_KEYS) {
   const value = process.env[key];
   env[key] = key === "AGY_ACP_BRIDGE_URL" ? (value ?? "unset") : value ? "set" : "unset";
 }
-log({ kind: "start", argv: process.argv.slice(2), env });
+log({ kind: "start", argv: process.argv.slice(2), cwd: process.cwd(), env });
 
 // ---- agent -> client requests -------------------------------------------
 

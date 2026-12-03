@@ -1230,3 +1230,322 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(info).toHaveBeenCalledWith("[Agy ACP] hello");
   });
 });
+
+function createEventStream() {
+  const queue: any[] = [];
+  const waiters: Array<{ resolve: (r: IteratorResult<any>) => void; reject: (e: unknown) => void }> = [];
+  let closed = false;
+  let failure: unknown;
+  let hasFailure = false;
+  let subscribeOpts: { types?: string[]; signal?: AbortSignal } | undefined;
+
+  const end = () => {
+    if (closed) return;
+    closed = true;
+    for (const w of waiters.splice(0)) w.resolve({ value: undefined, done: true });
+  };
+
+  const push = (ev: any) => {
+    if (closed) return;
+    const waiter = waiters.shift();
+    if (waiter) waiter.resolve({ value: ev, done: false });
+    else queue.push(ev);
+  };
+
+  const fail = (err: unknown) => {
+    if (closed) return;
+    closed = true;
+    hasFailure = true;
+    failure = err;
+    for (const w of waiters.splice(0)) w.reject(err);
+  };
+
+  const returnSpy = vi.fn(async (): Promise<IteratorResult<any>> => {
+    end();
+    return { value: undefined, done: true };
+  });
+
+  const subscribe = vi.fn((opts?: { types?: string[]; signal?: AbortSignal }) => {
+    subscribeOpts = opts;
+    opts?.signal?.addEventListener("abort", () => end(), { once: true });
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<any>> {
+            if (queue.length > 0) return Promise.resolve({ value: queue.shift()!, done: false });
+            if (hasFailure) {
+              const err = failure;
+              hasFailure = false;
+              return Promise.reject(err);
+            }
+            if (closed) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+          },
+          return: returnSpy,
+        };
+      },
+    };
+  });
+
+  return {
+    subscribe,
+    push,
+    fail,
+    end,
+    returnSpy,
+    get opts() {
+      return subscribeOpts;
+    },
+  };
+}
+
+describe("registerAgyAcpProvider: events and per-session cwd", () => {
+  it("subscribes to lifecycle and credential events and aborts + returns iterator on dispose()", async () => {
+    const events = createEventStream();
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+
+    const reg = await register(ctx);
+
+    expect(events.subscribe).toHaveBeenCalledTimes(1);
+    expect(events.opts?.types).toEqual([
+      "session.deleted",
+      "session.moved",
+      "credential.switched",
+      "credential.updated",
+      "location.shutdown",
+    ]);
+    expect(events.opts?.signal?.aborted).toBe(false);
+
+    await reg.dispose();
+
+    expect(events.opts?.signal?.aborted).toBe(true);
+    expect(events.returnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not subscribe to events for a remote workspace or when required registration fails", async () => {
+    const remoteEvents = createEventStream();
+    const remote = fakeCtx({ workspaceID: "wrk_1" });
+    remote.ctx.event = { subscribe: remoteEvents.subscribe };
+    const remoteReg = await registerAgyAcpProvider(remote.ctx, { probe: async () => ready(), installer: async () => {} });
+    expect(remoteEvents.subscribe).not.toHaveBeenCalled();
+    await remoteReg.dispose();
+
+    const failEvents = createEventStream();
+    const failing = fakeCtx();
+    failing.ctx.event = { subscribe: failEvents.subscribe };
+    failing.ctx.session.hook = vi.fn(async () => {
+      throw new Error("hook failed");
+    });
+    await expect(
+      registerAgyAcpProvider(failing.ctx, {
+        probe: async () => ready(),
+        installer: async () => {},
+        store: new SessionStore(path.join(dir, "sessions.json")),
+        pool: new AgyProcessPool(),
+        log: vi.fn(),
+        listModels: async () => ({ models: [], recognized: true }),
+        modelsStartupWaitMs: 0,
+      }),
+    ).rejects.toThrow("hook failed");
+    expect(failEvents.subscribe).not.toHaveBeenCalled();
+  });
+
+  it("session.deleted releases the pooled process, clears cached cwd, and deletes the SessionStore entry", async () => {
+    const events = createEventStream();
+    const sessionDir = mkdtempSync(path.join(os.tmpdir(), "agy-ses-del-"));
+    const sessionGet = vi.fn(async () => ({ location: { directory: sessionDir } }));
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+    ctx.session.get = sessionGet;
+
+    const pool = new AgyProcessPool<any>();
+    const entryDispose = vi.fn(async () => {});
+    await pool.acquire("ses-1", "fp-1", async () => ({ dispose: entryDispose }));
+    const store = new SessionStore(path.join(dir, "sessions.json"));
+    await store.set("ses-1", {
+      agySessionId: "agy-1",
+      fingerprint: "fp-1",
+      messageHashes: [],
+      interrupted: false,
+      updatedAt: Date.now(),
+    });
+
+    const reg = await register(ctx, { pool, store });
+    expect(await reg.deps.resolveCwd!("ses-1")).toBe(sessionDir);
+    expect(sessionGet).toHaveBeenCalledTimes(1);
+
+    events.push({ type: "session.deleted", data: { sessionID: "ses-1" } });
+
+    await vi.waitFor(() => expect(entryDispose).toHaveBeenCalledTimes(1));
+    await vi.waitFor(async () => expect(await store.get("ses-1")).toBeUndefined());
+    expect(pool.get("ses-1")).toBeUndefined();
+
+    // Cached cwd was cleared so a subsequent resolveCwd queries ctx.session.get again.
+    sessionGet.mockResolvedValueOnce({ location: { directory: undefined } } as any);
+    expect(await reg.deps.resolveCwd!("ses-1")).toBeUndefined();
+    expect(sessionGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("session.moved updates cached resolveCwd, releases pooled process, and deletes SessionStore entry", async () => {
+    const events = createEventStream();
+    const dirA = mkdtempSync(path.join(os.tmpdir(), "agy-move-a-"));
+    const dirB = mkdtempSync(path.join(os.tmpdir(), "agy-move-b-"));
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
+    const { ctx, rec } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+    ctx.session.get = vi.fn(async () => ({ location: { directory: dirA } }));
+
+    const pool = new AgyProcessPool<any>();
+    const store = new SessionStore(path.join(dir, "sessions.json"));
+    const reg = await register(ctx, { probe: async () => ready(agy.path), env: agy.env, pool, store });
+
+    const model = await languageModel(rec);
+    const first = await collect((await model.doStream(turn("ses-move"))).stream);
+    expect(first.some((p) => p.type === "error")).toBe(false);
+    expect(pool.get("ses-move")).toBeDefined();
+    expect(await store.get("ses-move")).toBeDefined();
+
+    events.push({ type: "session.moved", data: { sessionID: "ses-move", location: { directory: dirB } } });
+
+    await vi.waitFor(() => expect(pool.get("ses-move")).toBeUndefined());
+    await vi.waitFor(async () => expect(await store.get("ses-move")).toBeUndefined());
+    expect(await reg.deps.resolveCwd!("ses-move")).toBe(dirB);
+
+    const second = await collect((await model.doStream(turn("ses-move"))).stream);
+    expect(second.some((p) => p.type === "error")).toBe(false);
+    const news = agy.entries().filter((e) => e.kind === "recv" && e.message.method === "session/new");
+    expect(news).toHaveLength(2);
+    expect(news[0].message.params.cwd).toBe(dirA);
+    expect(news[1].message.params.cwd).toBe(dirB);
+
+    // session.moved without a valid directory clears the cached cwd as well.
+    events.push({ type: "session.moved", data: { sessionID: "ses-move", location: { directory: "" } } });
+    await vi.waitFor(() => expect(pool.get("ses-move")).toBeUndefined());
+    ctx.session.get.mockResolvedValueOnce(undefined);
+    expect(await reg.deps.resolveCwd!("ses-move")).toBeUndefined();
+  });
+
+  it("resolveCwd falls back to ctx.session.get, caches it, and handles missing or failing session.get", async () => {
+    const sesDir = mkdtempSync(path.join(os.tmpdir(), "agy-resolve-"));
+    const { ctx } = fakeCtx();
+    ctx.session.get = vi.fn(async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "ses-ok"
+        ? { location: { directory: sesDir } }
+        : sessionID === "ses-boom"
+          ? Promise.reject(new Error("session lookup failed"))
+          : undefined,
+    );
+
+    const reg = await register(ctx);
+    expect(await reg.deps.resolveCwd!("ses-ok")).toBe(sesDir);
+    expect(await reg.deps.resolveCwd!("ses-ok")).toBe(sesDir);
+    expect(ctx.session.get).toHaveBeenCalledTimes(1);
+
+    expect(await reg.deps.resolveCwd!("ses-missing")).toBeUndefined();
+    expect(await reg.deps.resolveCwd!("ses-boom")).toBeUndefined();
+
+    // Clears cached sessionCwds on dispose().
+    await reg.dispose();
+    ctx.session.get.mockResolvedValueOnce(undefined);
+    expect(await reg.deps.resolveCwd!("ses-ok")).toBeUndefined();
+
+    // Works when ctx.session.get is absent.
+    const { ctx: noGetCtx } = fakeCtx();
+    const regNoGet = await register(noGetCtx);
+    expect(await regNoGet.deps.resolveCwd!("ses-1")).toBeUndefined();
+  });
+
+  it("credential.switched and credential.updated for google-agy-acp re-probe and re-discover models; other integrations are ignored", async () => {
+    const events = createEventStream();
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+    const probe = vi.fn(async () => ready());
+    const listModels = vi.fn(async () => ({ models: [{ modelId: "m1" }], recognized: true }));
+
+    const reg = await register(ctx, { probe, listModels });
+    await reg.modelsReady;
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(listModels).toHaveBeenCalledTimes(1);
+
+    // Other integration is ignored.
+    events.push({ type: "credential.switched", data: { integrationID: "openai" } });
+    events.push({ type: "credential.updated", data: { integrationID: "anthropic" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(listModels).toHaveBeenCalledTimes(1);
+
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(2));
+
+    events.push({ type: "credential.updated", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(3));
+  });
+
+  it("location.shutdown triggers handle.dispose() and cleans up registrations and pool", async () => {
+    const events = createEventStream();
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    const catalogDispose = vi.fn(async () => {});
+    const { ctx } = fakeCtx();
+    ctx.catalog.transform = vi.fn(async () => ({ dispose: catalogDispose }));
+    ctx.event = { subscribe: events.subscribe };
+
+    await register(ctx, { pool });
+
+    events.push({ type: "location.shutdown", data: {} });
+
+    await vi.waitFor(() => expect(catalogDispose).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(disposeAll).toHaveBeenCalledTimes(1));
+    expect(events.opts?.signal?.aborted).toBe(true);
+    expect(events.returnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("failing ctx.event.subscribe logs a warning without failing registerAgyAcpProvider", async () => {
+    const log = vi.fn();
+    const { ctx } = fakeCtx();
+    ctx.event = {
+      subscribe: vi.fn(async () => {
+        throw new Error("event bus unavailable");
+      }),
+    };
+
+    const reg = await register(ctx, { log });
+
+    expect(reg.status().status).toBe("ready");
+    expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("event subscription failed: event bus unavailable"));
+  });
+
+  it("logs a warning on unexpected event stream error and per-event handler error without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const events = createEventStream();
+      const log = vi.fn();
+      const pool = new AgyProcessPool<any>();
+      vi.spyOn(pool, "release").mockRejectedValueOnce(new Error("release boom"));
+      const { ctx } = fakeCtx();
+      ctx.event = { subscribe: events.subscribe };
+
+      await register(ctx, { pool, log });
+
+      events.push({ type: "session.deleted", data: { sessionID: "ses-bad" } });
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("release boom")),
+      );
+
+      events.fail(new Error("stream dropped"));
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("stream dropped")),
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});
