@@ -1367,13 +1367,20 @@ describe("AgyAcpLanguageModel", () => {
     const live = h.deps.pool.get("ses-1")!;
     live.resumed = true;
     expect(live.agySessionId).toBe("s1");
+    expect(live.currentModelId).toBe("m1");
     expect(live.record).toBeDefined();
 
     await expect(live.openSession()).rejects.toThrow("newSession failed");
     expect(h.recv("session/close")).toHaveLength(1);
     expect(live.agySessionId).toBeUndefined();
+    expect(live.currentModelId).toBeUndefined();
     expect(live.record).toBeUndefined();
     expect(live.resumed).toBe(false);
+
+    await live.ensureModel("claude-sonnet-4-6");
+    expect(live.config.session.modelId).toBe("claude-sonnet-4-6");
+    expect(live.currentModelId).toBeUndefined();
+    expect(h.recv("session/set_model")).toHaveLength(0);
   });
 
   it("resumes the stored agy session when the process died while idle", async () => {
@@ -1526,6 +1533,176 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()[1].cwd).toBe(realpathSync(h.dir));
     expect(h.recv("session/new")[1].message.params.cwd).toBe(h.dir);
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("lookup failed"));
+  });
+
+  it("switches models in place via session/set_model without restarting process or replaying history", async () => {
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK, { expect: "session/set_model", reply: {} }, PROMPT_OK]);
+    const first = await run(h, opts([user("first")]));
+    expect(errorsOf(first)).toEqual([]);
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("second")]),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    expect(h.recv("session/close")).toHaveLength(0);
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(h.recv("session/set_model")).toHaveLength(1);
+    expect(h.recv("session/set_model")[0].message.params).toEqual({
+      sessionId: "s1",
+      modelId: "claude-sonnet-4-6",
+    });
+    expect(promptTexts(h)).toEqual([["first"], ["second"]]);
+  });
+
+  it("does not emit redundant session/set_model on subsequent prompts with the same model", async () => {
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK, { expect: "session/set_model", reply: {} }, PROMPT_OK, PROMPT_OK]);
+    await run(h, opts([user("first")]));
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const h1 = [user("first"), { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] }, user("second")];
+    await collect((await switchedModel.doStream(opts(h1))).stream);
+
+    const h2 = [...h1, { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] }, user("third")];
+    const third = await collect((await switchedModel.doStream(opts(h2))).stream);
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    expect(h.recv("session/set_model")).toHaveLength(1);
+    expect(promptTexts(h)).toEqual([["first"], ["second"], ["third"]]);
+  });
+
+  it("resumes stored agy session and switches model after an idle process exit without checkpoint replay", async () => {
+    const h = harness({
+      runs: [
+        [INIT, AUTH, NEW, PROMPT_OK],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          { expect: "session/set_model", reply: {} },
+          PROMPT_OK,
+        ],
+      ],
+    } as never);
+    const history = [user("hi")];
+    await run(h, opts(history));
+    const live = h.deps.pool.get("ses-1")!;
+    await live.proc.dispose();
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts([...history, { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("again")]),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(h.recv("session/set_model")).toHaveLength(1);
+    expect(h.recv("session/set_model")[0].message.params).toEqual({
+      sessionId: "s1",
+      modelId: "claude-sonnet-4-6",
+    });
+    expect(promptTexts(h)).toEqual([["hi"], ["again"]]);
+  });
+
+  it("opens a new session directly on the new model when editing history while switching model", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      PROMPT_OK,
+      CLOSE,
+      {
+        expect: "session/new",
+        reply: {
+          sessionId: "s2",
+          models: NEW.reply.models,
+          modes: { currentModeId: "auto" },
+        },
+      },
+      { expect: "session/set_model", reply: {} },
+      { expect: "session/set_config_option", reply: {} },
+      { expect: "session/prompt", notify: [chunk("ok", "agent_message_chunk", "s2")], reply: END },
+    ]);
+    await run(h, opts([user("first")]));
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts([user("edited"), { role: "assistant", content: [{ type: "text", text: "x" }] }, user("next")]),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    expect(h.recv("session/close")[0].message.params).toEqual({ sessionId: "s1" });
+    expect(h.recv("session/new")).toHaveLength(2);
+    expect(h.recv("session/set_model")).toHaveLength(1);
+    expect(h.recv("session/set_model")[0].message.params).toEqual({
+      sessionId: "s2",
+      modelId: "claude-sonnet-4-6",
+    });
+    const postNewMethods = h
+      .entries()
+      .filter((e) => e.kind === "recv" && e.message.params?.sessionId === "s2")
+      .map((e) => e.message.method);
+    expect(postNewMethods).toEqual(["session/set_model", "session/set_config_option", "session/prompt"]);
+    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+  });
+
+  it("switches model before a follow-up turn after a resumed turn settles", async () => {
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        { expect: "session/prompt", callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" }, reply: END },
+        { expect: "session/set_model", reply: {} },
+        { expect: "session/prompt", notify: [chunk("thanks")], reply: END },
+      ],
+      { deps: { softTimeoutMs: 20 } },
+    );
+    const history = [user("read a")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => bridgeTexts(h)[0] === STILL_RUNNING_TEXT);
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "late A")], { tools: [READ_TOOL] }),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    const sessionMethods = h
+      .entries()
+      .filter((e) => e.kind === "recv" && (e.message.method === "session/prompt" || e.message.method === "session/set_model"))
+      .map((e) => e.message.method);
+    expect(sessionMethods).toEqual(["session/prompt", "session/set_model", "session/prompt"]);
+    expect(h.recv("session/set_model")[0].message.params).toEqual({
+      sessionId: "s1",
+      modelId: "claude-sonnet-4-6",
+    });
+    expect(promptTexts(h)[1]![0]).toBe('<tool-result id="t1">\nlate A\n</tool-result>');
   });
 });
 

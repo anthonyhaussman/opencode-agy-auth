@@ -286,7 +286,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const { deps } = this;
     const auth = await deps.auth();
     const cwd = await this.resolveSessionCwd(key);
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId, cwd);
+    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, cwd);
     if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
@@ -340,7 +340,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         await previous.interruptWrite;
         live.turn = undefined;
       }
-      if (!created && (decision.kind === "fresh" || decision.kind === "changed")) await live.openSession();
+      if (!created && (decision.kind === "fresh" || decision.kind === "changed")) {
+        live.config.session.modelId = this.modelId;
+        await live.openSession();
+      }
+      if (!live.turn) await live.ensureModel(this.modelId);
       if (decision.kind === "continue") this.resolveToolResults(live, decision);
       await this.step(o, live, decision.blocks, out);
       return;
@@ -451,6 +455,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       return;
     }
     const nextPrefix = resumedTurn ? `${idPrefix}next-` : idPrefix;
+    await live.ensureModel(this.modelId);
     let turn = live.startTurn(blocks, nextPrefix);
     let result = await this.drive(o, live, turn, out);
     if (!result) return;

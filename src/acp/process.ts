@@ -348,12 +348,17 @@ export class AgyAcpProcess {
     return this.applySelections(sessionId, res ?? {}, p);
   }
 
+  async setModel(sessionId: string, modelId: string): Promise<void> {
+    await this.rpc("session/set_model", { sessionId, modelId }, this.controlTimeoutMs);
+  }
+
   private async applySelections(sessionId: string, res: any, p: NewSessionParams): Promise<NewSessionResult> {
     const models: AcpModelInfo[] = res.models?.availableModels ?? [];
-    const currentModelId: string | undefined = res.models?.currentModelId;
+    let activeModelId: string | undefined = res.models?.currentModelId;
 
-    if (p.modelId && p.modelId !== currentModelId) {
-      await this.rpc("session/set_model", { sessionId, modelId: p.modelId }, this.controlTimeoutMs);
+    if (p.modelId && p.modelId !== activeModelId) {
+      await this.setModel(sessionId, p.modelId);
+      activeModelId = p.modelId;
     }
     const configMode = Array.isArray(res.configOptions)
       ? res.configOptions.find((o: any) => o?.id === MODE_CONFIG_ID)?.currentValue
@@ -370,7 +375,7 @@ export class AgyAcpProcess {
         this.controlTimeoutMs,
       );
     }
-    return { sessionId, models, currentModelId };
+    return { sessionId, models, currentModelId: activeModelId };
   }
 
   async prompt(sessionId: string, blocks: AcpContentBlock[]): Promise<PromptResult> {

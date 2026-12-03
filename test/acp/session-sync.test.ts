@@ -67,27 +67,28 @@ describe("hashMessage / fingerprintOf", () => {
     const t1 = { name: "a", inputSchema: {} };
     const t2 = { name: "b", inputSchema: {} };
     const A = { method: "api", identity: "x" };
-    const base = fingerprintOf("s", [t1, t2], A, "m");
-    expect(fingerprintOf("s", [t2, t1], A, "m")).toBe(base);
-    expect(fingerprintOf("s2", [t1, t2], A, "m")).not.toBe(base);
-    expect(fingerprintOf("s", [t1], A, "m")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], { method: "oauth", identity: "x" }, "m")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], A, "m2")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" }, "m")).not.toBe(base);
+    expect(fingerprintOf).toHaveLength(4);
+    const base = fingerprintOf("s", [t1, t2], A);
+    expect(fingerprintOf("s", [t2, t1], A)).toBe(base);
+    expect(fingerprintOf("s2", [t1, t2], A)).not.toBe(base);
+    expect(fingerprintOf("s", [t1], A)).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], { method: "oauth", identity: "x" })).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" })).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], A, "/tmp/dir-a")).not.toBe(base);
   });
 
   it("fingerprint includes cwd when provided and matches omitted vs undefined", () => {
     const t1 = { name: "a", inputSchema: {} };
     const A = { method: "api", identity: "x" };
-    const omitted = fingerprintOf("s", [t1], A, "m");
-    const explicitUndefined = fingerprintOf("s", [t1], A, "m", undefined);
-    const dirA = fingerprintOf("s", [t1], A, "m", "/tmp/dir-a");
-    const dirB = fingerprintOf("s", [t1], A, "m", "/tmp/dir-b");
+    const omitted = fingerprintOf("s", [t1], A);
+    const explicitUndefined = fingerprintOf("s", [t1], A, undefined);
+    const dirA = fingerprintOf("s", [t1], A, "/tmp/dir-a");
+    const dirB = fingerprintOf("s", [t1], A, "/tmp/dir-b");
 
     expect(explicitUndefined).toBe(omitted);
     expect(dirA).not.toBe(omitted);
     expect(dirB).not.toBe(dirA);
-    expect(fingerprintOf("s", [t1], A, "m", "/tmp/dir-a")).toBe(dirA);
+    expect(fingerprintOf("s", [t1], A, "/tmp/dir-a")).toBe(dirA);
   });
 });
 

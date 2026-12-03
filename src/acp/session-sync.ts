@@ -118,7 +118,6 @@ export function fingerprintOf(
   system: string,
   tools: BridgeToolDef[],
   auth: { method: string; identity: string },
-  modelId: string,
   cwd?: string,
 ): string {
   const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -128,7 +127,6 @@ export function fingerprintOf(
       tools: sorted,
       authMethod: auth.method,
       authIdentity: auth.identity,
-      modelId,
       cwd,
     }),
   );
