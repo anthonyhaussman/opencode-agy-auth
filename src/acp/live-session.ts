@@ -32,6 +32,8 @@ export interface AgyAcpDeps {
   store: SessionStore;
   agyPath: string;
   cwd: string;
+  /** Resolves the working directory for a specific OpenCode session; falls back to `cwd`. */
+  resolveCwd?: (sessionID: string) => Promise<string | undefined> | string | undefined;
   env: NodeJS.ProcessEnv;
   /** Resolves the active credential once per call. */
   auth: () => Promise<AgyAuth>;
@@ -172,7 +174,7 @@ export class LiveSession implements PoolEntry {
     try {
       proc = await AgyAcpProcess.start({
         binaryPath: deps.agyPath,
-        cwd: deps.cwd,
+        cwd: config.session.cwd,
         env: buildAgyEnv(deps.env, {
           bridgeUrl: bridge.url,
           bridgeToken: bridge.token,

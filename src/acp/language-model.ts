@@ -232,13 +232,25 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     return { content, finishReason, usage, warnings };
   }
 
-  private sessionParams(ctx: CallContext, tools: BridgeToolDef[]) {
+  private sessionParams(ctx: CallContext, tools: BridgeToolDef[], cwd: string = this.deps.cwd) {
     const append = [ctx.system, renderToolIndex(tools)].filter(Boolean).join("\n\n");
     return {
-      cwd: this.deps.cwd,
+      cwd,
       ...(append ? { systemPromptAppend: append } : {}),
       modelId: this.modelId,
     };
+  }
+
+  private async resolveSessionCwd(sessionID: string): Promise<string> {
+    const { resolveCwd, cwd, log } = this.deps;
+    if (!resolveCwd) return cwd;
+    try {
+      const resolved = await resolveCwd(sessionID);
+      return resolved || cwd;
+    } catch (error) {
+      log("warn", `agy-acp: could not resolve session cwd: ${error instanceof Error ? error.message : String(error)}`);
+      return cwd;
+    }
   }
 
   private async run(o: LanguageModelV3CallOptions, warnings: SharedV3Warning[], ctx: CallContext, out: Out) {
@@ -273,7 +285,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   private async runLocked(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
     const { deps } = this;
     const auth = await deps.auth();
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId);
+    const cwd = await this.resolveSessionCwd(key);
+    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId, cwd);
     if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
@@ -289,7 +302,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             key,
             fingerprint,
             tools: ctx.tools,
-            session: this.sessionParams(ctx, ctx.tools),
+            session: this.sessionParams(ctx, ctx.tools, cwd),
             auth,
             ...(resumeId ? { resumeId } : {}),
           });

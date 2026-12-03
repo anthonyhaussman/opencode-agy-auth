@@ -119,6 +119,7 @@ export function fingerprintOf(
   tools: BridgeToolDef[],
   auth: { method: string; identity: string },
   modelId: string,
+  cwd?: string,
 ): string {
   const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return sha256(
@@ -128,6 +129,7 @@ export function fingerprintOf(
       authMethod: auth.method,
       authIdentity: auth.identity,
       modelId,
+      cwd,
     }),
   );
 }
