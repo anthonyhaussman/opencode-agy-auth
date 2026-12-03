@@ -125,6 +125,7 @@ function definedOnly<T extends object>(o: T | undefined): Partial<T> {
 /** agy process + MCP bridge + agy session for one OpenCode session. */
 export class LiveSession implements PoolEntry {
   agySessionId?: string;
+  currentModelId?: string;
   turn?: LiveTurn;
   dead = false;
   record?: SessionRecord;
@@ -216,11 +217,13 @@ export class LiveSession implements PoolEntry {
     this.pending.takeLateResults();
     const prev = this.agySessionId;
     this.agySessionId = undefined;
+    this.currentModelId = undefined;
     this.record = undefined;
     this.resumed = false;
     if (prev) await this.proc.closeSession(prev);
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
+    this.currentModelId = res.currentModelId ?? this.config.session.modelId;
     return res.models;
   }
 
@@ -232,6 +235,7 @@ export class LiveSession implements PoolEntry {
     try {
       const res = await this.proc.resumeSession(sessionId, this.config.session);
       this.agySessionId = res.sessionId;
+      this.currentModelId = res.currentModelId ?? this.config.session.modelId;
       this.resumed = true;
       return res.models;
     } catch (error) {
@@ -240,6 +244,14 @@ export class LiveSession implements PoolEntry {
       this.log("warn", `agy session/resume failed, opening a new session: ${detail}`);
       return this.openSession();
     }
+  }
+
+  /** Switches the active model on the live agy session in place when needed. */
+  async ensureModel(modelId: string): Promise<void> {
+    this.config.session.modelId = modelId;
+    if (!this.agySessionId || this.currentModelId === modelId) return;
+    await this.proc.setModel(this.agySessionId, modelId);
+    this.currentModelId = modelId;
   }
 
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {

@@ -242,7 +242,8 @@ describe("AgyAcpProcess", () => {
       { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" });
+    const res = await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" });
+    expect(res).toEqual({ sessionId: "s1", models: [], currentModelId: "claude-sonnet-4-6" });
     const methods = t
       .entries()
       .filter((e) => e.kind === "recv" && e.message.method?.startsWith("session/") && e.message.method !== "session/new")
@@ -303,7 +304,7 @@ describe("AgyAcpProcess", () => {
       mcpServers: [],
       _meta: { antigravity: { systemPrompt: { append: "sys" } } },
     });
-    expect(res).toEqual({ sessionId: "old-1", models: [{ modelId: "m1" }], currentModelId: "m1" });
+    expect(res).toEqual({ sessionId: "old-1", models: [{ modelId: "m1" }], currentModelId: "m2" });
     expect(t.recv("session/set_model")[0].message.params).toEqual({ sessionId: "old-1", modelId: "m2" });
     expect(t.recv("session/set_config_option").map((e) => e.message.params.configId)).toEqual(["mode"]);
   });
@@ -438,6 +439,31 @@ describe("AgyAcpProcess", () => {
     const p = await t.start();
     const result = await Promise.race([
       p.newSession({ cwd: "/w", modelId: "m2" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/set_model timed out after 50ms/);
+  });
+
+  it("setModel sends session/set_model and enforces controlTimeoutMs", async () => {
+    const t = setup(
+      [
+        INIT,
+        { expect: "session/set_model", reply: {} },
+        { expect: "session/set_model" },
+      ],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    await p.setModel("s1", "claude-sonnet-4-6");
+    expect(t.recv("session/set_model")[0].message.params).toEqual({
+      sessionId: "s1",
+      modelId: "claude-sonnet-4-6",
+    });
+    const result = await Promise.race([
+      p.setModel("s1", "m2").then(
         () => "resolved",
         (err: Error) => err.message,
       ),
