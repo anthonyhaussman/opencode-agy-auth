@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import type { OpenCodeV2PluginContext, OpenCodeV2Registration } from "./types";
+import type {
+  OpenCodeV2AuthMethod,
+  OpenCodeV2CommandMethod,
+  OpenCodeV2ExternalMethod,
+  OpenCodeV2PluginContext,
+  OpenCodeV2Registration,
+} from "./types";
 import type { AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import { classifyAgyError } from "./errors";
@@ -13,53 +19,94 @@ export type AgyAcpStatus =
   | { status: "needs_auth"; message: string }
   | { status: "ready"; version: string };
 
-const EXTERNAL_IDS: ReadonlySet<string> = new Set(["oauth-personal", "oauth-business", "agent-platform"]);
+export interface AgyAcpAuthMethodRegistration {
+  integrationID: string;
+  method: OpenCodeV2AuthMethod;
+}
 
-function externalMethod(id: string, label: string, title: string, description: string) {
+const EXTERNAL_IDS: ReadonlySet<string> = new Set(["oauth-personal", "oauth-business", "agent-platform"]);
+const OAUTH_PERSONAL_LABEL = "Google login (personal account, via agy)";
+const OAUTH_BUSINESS_LABEL = "Google login (Gemini Enterprise / Workspace, via agy)";
+
+function externalMethod(
+  id: string,
+  label: string,
+  title: string,
+  description: string,
+): { integrationID: string; method: OpenCodeV2ExternalMethod } {
   return {
     integrationID: AGY_ACP_PROVIDER_ID,
     method: {
       id,
-      type: "external" as const,
+      type: "external",
       label,
-      form: [{ key: "confirmed", type: "boolean" as const, title, description, default: true }],
+      form: [{ key: "confirmed", type: "boolean", title, description, default: true }],
+    },
+  };
+}
+
+function commandMethod(
+  id: string,
+  label: string,
+  agyPath: string,
+): { integrationID: string; method: OpenCodeV2CommandMethod } {
+  return {
+    integrationID: AGY_ACP_PROVIDER_ID,
+    method: {
+      id,
+      type: "command",
+      label,
+      command: [agyPath, "acp", "--login"],
     },
   };
 }
 
 /**
- * Auth methods, mapped to agy's ACP `authMethods`. Google login methods are
- * external: the user signs in with agy itself and the plugin never touches
- * agy's OAuth tokens. The API key is stored by OpenCode (method type `key`).
+ * Auth methods, mapped to agy's ACP `authMethods`. When `agyPath` is available,
+ * Google login methods use native OpenCode v2 `type: "command"` (`agy acp --login`);
+ * otherwise they fall back to `type: "external"` terminal instructions. The plugin
+ * never touches agy's OAuth tokens. The API key is stored by OpenCode (method type `key`).
  */
-export const AGY_ACP_AUTH_METHODS = [
-  externalMethod(
-    "oauth-personal",
-    "Google login (personal account, via agy)",
-    "Sign in with agy",
-    'Run "agy" in a terminal and sign in with your Google account, then confirm here.',
-  ),
-  externalMethod(
-    "oauth-business",
-    "Google login (Gemini Enterprise / Workspace, via agy)",
-    "Sign in with agy",
-    'Run "agy" in a terminal and sign in with your Gemini Enterprise or Workspace account, then confirm here.',
-  ),
-  { integrationID: AGY_ACP_PROVIDER_ID, method: { type: "key" as const, label: "Gemini API key" } },
-  externalMethod(
-    "agent-platform",
-    "Vertex AI / Agent Platform (Application Default Credentials)",
-    "Use Application Default Credentials",
-    'Run "gcloud auth application-default login" (or set GOOGLE_APPLICATION_CREDENTIALS) and configure the Google Cloud project for agy, then confirm here. Nothing is stored by OpenCode.',
-  ),
-];
+export function buildAuthMethods(agyPath?: string): AgyAcpAuthMethodRegistration[] {
+  const commandPath = agyPath && agyPath.trim().length > 0 ? agyPath : undefined;
+  return [
+    commandPath
+      ? commandMethod("oauth-personal", OAUTH_PERSONAL_LABEL, commandPath)
+      : externalMethod(
+          "oauth-personal",
+          OAUTH_PERSONAL_LABEL,
+          "Sign in with agy",
+          'Run "agy" in a terminal and sign in with your Google account, then confirm here.',
+        ),
+    commandPath
+      ? commandMethod("oauth-business", OAUTH_BUSINESS_LABEL, commandPath)
+      : externalMethod(
+          "oauth-business",
+          OAUTH_BUSINESS_LABEL,
+          "Sign in with agy",
+          'Run "agy" in a terminal and sign in with your Gemini Enterprise or Workspace account, then confirm here.',
+        ),
+    { integrationID: AGY_ACP_PROVIDER_ID, method: { type: "key", label: "Gemini API key" } },
+    externalMethod(
+      "agent-platform",
+      "Vertex AI / Agent Platform (Application Default Credentials)",
+      "Use Application Default Credentials",
+      'Run "gcloud auth application-default login" (or set GOOGLE_APPLICATION_CREDENTIALS) and configure the Google Cloud project for agy, then confirm here. Nothing is stored by OpenCode.',
+    ),
+  ];
+}
 
-export async function registerIntegration(ctx: OpenCodeV2PluginContext): Promise<OpenCodeV2Registration | undefined> {
+export const AGY_ACP_AUTH_METHODS = buildAuthMethods();
+
+export async function registerIntegration(
+  ctx: OpenCodeV2PluginContext,
+  getAgyPath?: () => string | undefined,
+): Promise<OpenCodeV2Registration | undefined> {
   const handle = await (ctx.integration as any)?.transform?.((editor: any) => {
     editor?.update?.(AGY_ACP_PROVIDER_ID, (integration: any) => {
       integration.name = AGY_ACP_PROVIDER_NAME;
     });
-    for (const registration of AGY_ACP_AUTH_METHODS) editor?.method?.update?.(registration);
+    for (const registration of buildAuthMethods(getAgyPath?.())) editor?.method?.update?.(registration);
   });
   return isRegistration(handle) ? handle : undefined;
 }
@@ -92,7 +139,7 @@ export async function resolveAuth(ctx: OpenCodeV2PluginContext): Promise<Resolve
     const keyId = createHash("sha256").update(credential.key).digest("hex").slice(0, 16);
     return { identity: `${identity}#key:${keyId}`, connection, method: "gemini-api-key", apiKey: credential.key };
   }
-  if (credential?.type === "external" && EXTERNAL_IDS.has(credential.methodID)) {
+  if ((credential?.type === "external" || credential?.type === "command") && EXTERNAL_IDS.has(credential.methodID)) {
     return { identity, connection, method: credential.methodID as AgyAuthMethod };
   }
   return { identity, connection, method: "oauth-personal" };

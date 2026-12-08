@@ -98,6 +98,33 @@ export interface OpenCodeV2ConnectionStatus {
   url?: string;
 }
 
+export interface OpenCodeV2CommandMethod {
+  id: string;
+  type: "command";
+  label: string;
+  command: string[];
+}
+
+export interface OpenCodeV2ExternalMethod {
+  id: string;
+  type: "external";
+  label: string;
+  form?: Array<{
+    key: string;
+    type: "boolean";
+    title: string;
+    description: string;
+    default?: boolean;
+  }>;
+}
+
+export interface OpenCodeV2KeyMethod {
+  type: "key";
+  label: string;
+}
+
+export type OpenCodeV2AuthMethod = OpenCodeV2CommandMethod | OpenCodeV2ExternalMethod | OpenCodeV2KeyMethod;
+
 export interface OpenCodeV2IntegrationConnection {
   active?: (integrationID: string) => Promise<any>;
   resolve?: (connection: any) => Promise<any>;
@@ -131,7 +158,10 @@ export interface OpenCodeV2PluginContext {
           transformer: (editor: any) => void,
         ) => Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
       }
-  ) & { connection?: OpenCodeV2IntegrationConnection };
+  ) & {
+    connection?: OpenCodeV2IntegrationConnection;
+    reload?: () => Promise<void> | void;
+  };
   location: OpenCodeV2PluginLocation;
 }
 

@@ -36,7 +36,7 @@ Pick a method when connecting the `google-agy-acp` provider:
 
 - **Gemini API key** (recommended): stored by OpenCode, passed to agy as `GEMINI_API_KEY` in the child environment.
 - **Vertex AI / Agent Platform** (recommended): uses your Application Default Credentials. Nothing is stored by OpenCode.
-- **Google login (personal or Gemini Enterprise / Workspace)**: you sign in with `agy` itself; the plugin never reads, refreshes or forwards agy's OAuth tokens and never reads the OS keyring.
+- **Google login (personal or Gemini Enterprise / Workspace)**: when `agy` is available, OpenCode runs `agy acp --login` directly (falling back to manual terminal instructions if `agy` is not yet installed); the plugin never reads, refreshes or forwards agy's OAuth tokens and never reads the OS keyring.
 
 ### What this provider changes on your machine
 
