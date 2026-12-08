@@ -30,7 +30,8 @@ type StepOutcome =
 
 type DriveResult =
   | { kind: "settled"; result: PromptResult }
-  | { kind: "paused" }
+  | { kind: "tool-calls" }
+  | { kind: "detached" }
   | { kind: "ended" };
 
 /** `"empty"`: agy ended the turn with thinking only and the caller asked to retry. */
@@ -435,14 +436,16 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     retryEmpty = false,
     idPrefix = "",
   ): Promise<StepResult> {
-    let pendingBlocks = [...live.takeDeferredBlocks(), ...decisionBlocks];
+    const priorDeferred = live.takeDeferredBlocks();
+    let pendingBlocks = [...priorDeferred, ...decisionBlocks];
     let last: PromptResult | undefined;
     let nudged = false;
     const resumedTurn = live.turn;
     if (resumedTurn) {
       const driven = await this.drive(o, live, resumedTurn, out);
       if (driven.kind !== "settled") {
-        if (driven.kind === "paused" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
+        if (driven.kind === "tool-calls" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
+        else if (driven.kind === "detached" && priorDeferred.length > 0) live.deferBlocks(priorDeferred);
         return;
       }
       last = driven.result;
@@ -511,13 +514,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const outcome = await this.consume(turn, out);
     out.onCancel = undefined;
     // The reader went away: leave the turn (and its queued parts) for the next call.
-    if (outcome.kind === "detached") return { kind: "paused" };
+    if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
       await this.writeRecord(live, o);
       // agy reports prompt usage only at the end of the turn; usage_update gives the context in use so far.
       const usage = mapUsage(turn.contextUsed !== undefined ? { inputTokens: turn.contextUsed } : undefined);
       out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
-      return { kind: "paused" };
+      return { kind: "tool-calls" };
     }
     turn.detachAbort?.();
     if (outcome.kind === "aborted") {
