@@ -122,6 +122,11 @@ describe("template", () => {
     });
     expect(primary.body).toContain("call_mcp_tool");
     expect(primary.body).toContain("opencode-bridge_bridge");
+    expect(primary.body).toMatch(/system prompt/i);
+    expect(primary.body).toMatch(/directly without reading schema files/i);
+    expect(primary.body).toContain("~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/<tool>.json");
+    expect(primary.body).not.toMatch(/before the first call/i);
+    expect(primary.body).not.toContain(String.fromCharCode(0x2014));
 
     const side = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode-side.md"), "utf8"));
     expect(side.front).toMatchObject({
