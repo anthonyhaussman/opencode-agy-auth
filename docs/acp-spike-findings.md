@@ -421,3 +421,23 @@ Result: Track D can ship `agy-plugin/agents/opencode-side.md` and keep a warm to
 - Verified under both non-TTY and PTY execution: prints the Google OAuth URL and waits on `Then paste the authorization code, or the full URL of the page you land on, and press Enter:`, exiting `1` on EOF/cancel.
 
 Result: Track D can advertise native OpenCode v2 `type: "command"` auth (`[agyPath, "acp", "--login"]`) when `agy` resolves, with `external` fallback when unavailable.
+
+## Re-check on agy 1.5.26
+
+Date: 2026-12-08. OpenCode 2.4.6. Audited through ACP and CLI JSON outputs (no direct Code Assist calls).
+
+- Release delta (`1.5.23` through `1.5.26`):
+  - `initialize` reports `agentInfo.version` `1.5.26` and adds `sessionCapabilities.fork: {}`, `mcpCapabilities: { http: true }`, and `_meta.antigravity.autoReview: true` alongside existing capabilities (`loadSession`, `sessionCapabilities` resume/close/load/list/additionalDirectories, `auth.logout`, `_meta.antigravity.tier: true`, `_meta.antigravity.systemPrompt.append: true`). `authMethods` (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`) and `authenticate` tier (`g1-pro-tier`) unchanged.
+  - `session/new` returns 20 models, 4 modes, and 3 `configOptions` (`model`, `thought_level` including `xhigh`, `mode`). Unknown `sessionId` on `session/resume` returns JSON-RPC `-32002` (handled by `resumeOrOpen` in `src/acp/live-session.ts`).
+  - Rolling 5-hour usage limits (`1.5.25`+): `agy` stops without retrying on `"5-hour usage limit reached"`, `"5-hour third-party usage limit reached"`, and `"Usage limit reached"`, emitting visible step errors as `"\n⚠ %s\n"`. Updated `src/acp/errors.ts`, `src/acp/stream-map.ts`, and `src/acp/language-model.ts` to classify and surface these as `rate_limited` without claiming agy retried. Updated ToS messages (`1.5.24`/`1.5.25`) remain covered by `TOS_MARKER` verbatim.
+  - Deferred: `mcpCapabilities.http` migration and `session/fork` stay out of scope (`mcpServers: []` unchanged); extra `autoReview` permission metadata is ignored by `decidePermission`.
+- Quota CLI and models: both `agy -p /usage --output-format json` and `agy usage --output-format json` return `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, and `reset_time` (matches `opencode-quota`). `agy --output-format stream-json models` returns 20 models.
+- Restricted agent gating and Track C/D parity (`opencode-bridge` `1.1.0`, `agy plugin validate ./agy-plugin` passed):
+  - `agy acp --agent opencode` with bridge connected exposes only `read_file, call_mcp_tool, list_resources, read_resource, manage_task`.
+  - `agy acp --agent opencode-side` exposes only `manage_task` and reuses warm sessions cleanly.
+  - `agy acp --login < /dev/null` prints the Google OAuth URL and exits `1` on EOF.
+  - `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`: 3/3 passed (plain prompt `5692 ms`, echo bridge round-trip `10242 ms`, never lets `write_file` succeed `6146 ms`).
+- Permission shape and denied `read_file`: bridge `call_mcp_tool` permission shape unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denied out-of-workspace `read_file` still cancels sibling calls and ends the turn with `end_turn` (`failedCallsNudge` in `src/acp/language-model.ts` stays).
+- MCP wait limit: a blocked bridge `tools/call` failed `180.01 s` after allow with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`. Still 180 s (bridge soft-reply stays 170 s).
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `158.52 s`; `tools.opencode.sessionMove` succeeds in `2.80 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`.
