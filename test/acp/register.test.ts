@@ -9,6 +9,7 @@ import type { AgyProbe, ExecFn } from "../../src/acp/binary";
 import { AGY_ACP_PROVIDER_ID, MIN_AGY_VERSION } from "../../src/acp/constants";
 import { AgyAcpLanguageModel } from "../../src/acp/language-model";
 import { registerAgyAcpProvider, type AgyAcpRegistration } from "../../src/acp/register";
+import { AGY_ACP_AUTH_METHODS, buildAuthMethods } from "../../src/acp/register-auth";
 import { placeholderPackage } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool } from "../../src/acp/process";
@@ -46,6 +47,7 @@ interface Recorder {
   statusCalls: any[];
   toasts: any[];
   reload: ReturnType<typeof vi.fn>;
+  integrationReload: ReturnType<typeof vi.fn>;
   apply(): Promise<void>;
   sdk(ev: any): Promise<any>;
   hook(name: string): (ev: any) => any;
@@ -100,12 +102,14 @@ function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: bool
     statusCalls: [],
     toasts: [],
     reload: vi.fn(async () => {}),
+    integrationReload: vi.fn(async () => {}),
     async apply() {
       for (const fn of transforms.catalog) {
         await fn({ provider: { update: updateProvider }, model: { update: updateModel } });
       }
       for (const fn of transforms.provider) await fn({ update: updateProvider });
       for (const fn of transforms.model) await fn({ update: updateModel });
+      if (transforms.integration.length > 0) rec.methods = [];
       for (const fn of transforms.integration) {
         await fn({
           update: (id: string, f: (i: any) => void) => {
@@ -138,6 +142,7 @@ function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: bool
     aisdk: { hook: (name: string, handler: any) => rec.sdkHooks.push({ name, handler }) },
     integration: {
       transform: (fn: any) => transforms.integration.push(fn),
+      reload: () => rec.integrationReload(),
       ...(o.noConnection
         ? {}
         : {
@@ -778,31 +783,357 @@ describe("registerAgyAcpProvider: aisdk and session hooks", () => {
 });
 
 describe("registerAgyAcpProvider: integration and auth", () => {
-  it("adds the four auth methods", async () => {
+  it("adds the four auth methods with command auth when probe is ready", async () => {
     const { ctx, rec } = fakeCtx();
-    await register(ctx);
+    await register(ctx, { probe: async () => ready("/fake/agy") });
     await rec.apply();
     expect(rec.integrations.get(AGY_ACP_PROVIDER_ID).name).toMatch(/Antigravity/);
     const methods = rec.methods.map((m) => m.method);
     expect(rec.methods.every((m) => m.integrationID === AGY_ACP_PROVIDER_ID)).toBe(true);
     const byId = (id: string) => methods.find((m) => m.id === id);
-    expect(byId("oauth-personal")).toMatchObject({ type: "external" });
-    expect(byId("oauth-business")).toMatchObject({ type: "external" });
+    expect(byId("oauth-personal")).toEqual({
+      id: "oauth-personal",
+      type: "command",
+      label: "Google login (personal account, via agy)",
+      command: ["/fake/agy", "acp", "--login"],
+    });
+    expect("form" in byId("oauth-personal")).toBe(false);
+    expect(byId("oauth-business")).toEqual({
+      id: "oauth-business",
+      type: "command",
+      label: "Google login (Gemini Enterprise / Workspace, via agy)",
+      command: ["/fake/agy", "acp", "--login"],
+    });
+    expect("form" in byId("oauth-business")).toBe(false);
     expect(byId("agent-platform")).toMatchObject({ type: "external" });
-    expect(JSON.stringify(byId("oauth-personal").form)).toMatch(/agy/);
     expect(JSON.stringify(byId("agent-platform").form)).toMatch(/gcloud auth application-default login/);
     expect(methods.find((m) => m.type === "key")).toMatchObject({ type: "key", label: expect.stringMatching(/Gemini API key/) });
     expect(methods).toHaveLength(4);
+    expect(rec.integrationReload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing", { status: "missing" } as AgyProbe],
+    ["too_old", { status: "too_old", path: "/fake/agy", version: "1.5.8" } as AgyProbe],
+    ["failed", { status: "failed", path: "/fake/agy", error: "bad output" } as AgyProbe],
+  ])("falls back to external auth methods when probe is %s", async (_name, probeResult) => {
+    const { ctx, rec } = fakeCtx();
+    await register(ctx, { probe: async () => probeResult });
+    await rec.apply();
+    const methods = rec.methods.map((m) => m.method);
+    const byId = (id: string) => methods.find((m) => m.id === id);
+    expect(byId("oauth-personal")).toMatchObject({ type: "external" });
+    expect("command" in byId("oauth-personal")).toBe(false);
+    expect(JSON.stringify(byId("oauth-personal").form)).toMatch(/agy/);
+    expect(byId("oauth-business")).toMatchObject({ type: "external" });
+    expect("command" in byId("oauth-business")).toBe(false);
+    expect(JSON.stringify(byId("oauth-business").form)).toMatch(/agy/);
+    expect(byId("agent-platform")).toMatchObject({ type: "external" });
+    expect(methods.find((m) => m.type === "key")).toMatchObject({ type: "key", label: "Gemini API key" });
+    expect(methods).toHaveLength(4);
+    expect(rec.integrationReload).not.toHaveBeenCalled();
   });
 
   it("oauth-personal description omits the stale ToS warning", async () => {
     const { ctx, rec } = fakeCtx();
-    await register(ctx);
+    await register(ctx, { probe: async () => ({ status: "missing" }) });
     await rec.apply();
     const personal = rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal");
     expect(personal?.form?.[0]?.description).toBe(
       'Run "agy" in a terminal and sign in with your Google account, then confirm here.',
     );
+
+    // Static fallback list and empty/whitespace agyPath also return external methods.
+    for (const list of [AGY_ACP_AUTH_METHODS, buildAuthMethods(""), buildAuthMethods("   ")]) {
+      const m = list.map((r) => r.method).find((x) => "id" in x && x.id === "oauth-personal");
+      expect(m).toMatchObject({ type: "external" });
+      expect(m && m.type === "external" ? m.form?.[0]?.description : undefined).toBe(
+        'Run "agy" in a terminal and sign in with your Google account, then confirm here.',
+      );
+    }
+  });
+
+  it("reloads integration auth methods on probe transitions and avoids spurious reloads", async () => {
+    const events = createEventStream();
+    const { ctx, rec } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+
+    let resolveInitial!: (p: AgyProbe) => void;
+    const probe = vi
+      .fn<() => Promise<AgyProbe>>()
+      .mockImplementationOnce(() => new Promise<AgyProbe>((r) => (resolveInitial = r)))
+      .mockResolvedValueOnce(ready("/fake/agy"))
+      .mockResolvedValueOnce({ status: "missing" })
+      .mockResolvedValueOnce(ready("/opt/agy"))
+      .mockResolvedValueOnce(ready("/usr/local/bin/agy"));
+
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe,
+      installer: async () => {},
+      store: new SessionStore(path.join(dir, "sessions.json")),
+      pool: new AgyProcessPool(),
+      log: vi.fn(),
+      listModels: async () => ({ models: [], recognized: true }),
+      modelsStartupWaitMs: 0,
+    });
+    regs.push(reg);
+
+    // While probe is still pending, auth methods fall back to external without reloading.
+    await rec.apply();
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({ type: "external" });
+    expect(rec.integrationReload).not.toHaveBeenCalled();
+
+    // Pending -> ready triggers one reload and switches oauth methods to command.
+    resolveInitial(ready("/fake/agy"));
+    await reg.ready;
+    expect(rec.integrationReload).toHaveBeenCalledTimes(1);
+    await rec.apply();
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toEqual({
+      id: "oauth-personal",
+      type: "command",
+      label: "Google login (personal account, via agy)",
+      command: ["/fake/agy", "acp", "--login"],
+    });
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-business")).toEqual({
+      id: "oauth-business",
+      type: "command",
+      label: "Google login (Gemini Enterprise / Workspace, via agy)",
+      command: ["/fake/agy", "acp", "--login"],
+    });
+
+    // Re-probing with the exact same path must not trigger a spurious reload.
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(rec.integrationReload).toHaveBeenCalledTimes(1);
+
+    // Ready -> missing reloads and falls back to external.
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(rec.integrationReload).toHaveBeenCalledTimes(2));
+    await rec.apply();
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({ type: "external" });
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-business")).toMatchObject({ type: "external" });
+
+    // Missing -> ready reloads and restores command with new path.
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(rec.integrationReload).toHaveBeenCalledTimes(3));
+    await rec.apply();
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({
+      type: "command",
+      command: ["/opt/agy", "acp", "--login"],
+    });
+
+    // Ready -> ready with a different path reloads and updates command path.
+    events.push({ type: "credential.updated", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(rec.integrationReload).toHaveBeenCalledTimes(4));
+    await rec.apply();
+    expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({
+      type: "command",
+      command: ["/usr/local/bin/agy", "acp", "--login"],
+    });
+  });
+
+  it("handles runProbe vs registerIntegration race timings cleanly without spurious or missed reloads", async () => {
+    const runTransform = async (fn: any, rec: Recorder) => {
+      rec.methods = [];
+      await fn({
+        update: (id: string, f: (i: any) => void) => {
+          const i = rec.integrations.get(id) ?? { id };
+          f(i);
+          rec.integrations.set(id, i);
+        },
+        method: { update: (m: any) => rec.methods.push(m) },
+      });
+    };
+
+    // 1. Probe resolves BEFORE registerIntegration, and transform runs synchronously inside transform().
+    {
+      const { ctx, rec } = fakeCtx();
+      ctx.integration.transform = vi.fn(async (fn: any) => {
+        await runTransform(fn, rec);
+      });
+      await register(ctx, { probe: async () => ready("/fast/agy") });
+      expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({
+        type: "command",
+        command: ["/fast/agy", "acp", "--login"],
+      });
+      expect(rec.integrationReload).not.toHaveBeenCalled();
+    }
+
+    // 2. Probe resolves DURING registerIntegration AFTER transform already rendered external -> must reload once.
+    {
+      const { ctx, rec } = fakeCtx();
+      let resolveProbe!: (p: AgyProbe) => void;
+      let finishTransform!: () => void;
+      let savedFn: any;
+      ctx.integration.transform = vi.fn(async (fn: any) => {
+        savedFn = fn;
+        await runTransform(fn, rec);
+        await new Promise<void>((r) => (finishTransform = r));
+      });
+      const pendingReg = registerAgyAcpProvider(ctx, {
+        probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+        installer: async () => {},
+        store: new SessionStore(path.join(dir, "sessions-mid1.json")),
+        pool: new AgyProcessPool(),
+        log: vi.fn(),
+        listModels: async () => ({ models: [], recognized: true }),
+        modelsStartupWaitMs: 0,
+      });
+      await vi.waitFor(() => expect(finishTransform).toBeDefined());
+      // Transform ran while probe was pending -> rendered external.
+      expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({ type: "external" });
+
+      // Probe finishes while registerIntegration is still awaiting -> must not reload prematurely.
+      resolveProbe(ready("/mid/agy"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(rec.integrationReload).not.toHaveBeenCalled();
+
+      // Once registerIntegration settles, it detects the stale render and triggers one reload.
+      finishTransform();
+      const reg = await pendingReg;
+      regs.push(reg);
+      expect(rec.integrationReload).toHaveBeenCalledTimes(1);
+      await runTransform(savedFn, rec);
+      expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({
+        type: "command",
+        command: ["/mid/agy", "acp", "--login"],
+      });
+    }
+
+    // 3. Probe resolves DURING registerIntegration when transform was NOT evaluated yet -> zero reloads.
+    {
+      const { ctx, rec } = fakeCtx();
+      let resolveProbe!: (p: AgyProbe) => void;
+      let finishTransform!: () => void;
+      const origTransform = ctx.integration.transform;
+      ctx.integration.transform = vi.fn(async (fn: any) => {
+        origTransform(fn);
+        await new Promise<void>((r) => (finishTransform = r));
+      });
+      const pendingReg = registerAgyAcpProvider(ctx, {
+        probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+        installer: async () => {},
+        store: new SessionStore(path.join(dir, "sessions-mid2.json")),
+        pool: new AgyProcessPool(),
+        log: vi.fn(),
+        listModels: async () => ({ models: [], recognized: true }),
+        modelsStartupWaitMs: 0,
+      });
+      await vi.waitFor(() => expect(finishTransform).toBeDefined());
+      resolveProbe(ready("/deferred/agy"));
+      await Promise.resolve();
+      await Promise.resolve();
+      finishTransform();
+      const reg = await pendingReg;
+      regs.push(reg);
+      expect(rec.integrationReload).not.toHaveBeenCalled();
+      await rec.apply();
+      expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({
+        type: "command",
+        command: ["/deferred/agy", "acp", "--login"],
+      });
+    }
+
+    // 4. Probe resolves to missing AFTER registerIntegration -> zero reloads (already external).
+    {
+      const { ctx, rec } = fakeCtx();
+      let resolveProbe!: (p: AgyProbe) => void;
+      const reg = await registerAgyAcpProvider(ctx, {
+        probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+        installer: async () => {},
+        store: new SessionStore(path.join(dir, "sessions-late-missing.json")),
+        pool: new AgyProcessPool(),
+        log: vi.fn(),
+        listModels: async () => ({ models: [], recognized: true }),
+        modelsStartupWaitMs: 0,
+      });
+      regs.push(reg);
+      resolveProbe({ status: "missing" });
+      await reg.ready;
+      expect(rec.integrationReload).not.toHaveBeenCalled();
+    }
+  });
+
+  it("handles absent, rejecting, or throwing integration.reload without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // Absent reload.
+      {
+        const { ctx, rec } = fakeCtx();
+        delete ctx.integration.reload;
+        let resolveProbe!: (p: AgyProbe) => void;
+        const reg = await registerAgyAcpProvider(ctx, {
+          probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+          installer: async () => {},
+          store: new SessionStore(path.join(dir, "sessions-noreload.json")),
+          pool: new AgyProcessPool(),
+          log: vi.fn(),
+          listModels: async () => ({ models: [], recognized: true }),
+          modelsStartupWaitMs: 0,
+        });
+        regs.push(reg);
+        resolveProbe(ready("/fake/agy"));
+        await reg.ready;
+        await rec.apply();
+        expect(rec.methods.map((m) => m.method).find((m) => m.id === "oauth-personal")).toMatchObject({
+          type: "command",
+          command: ["/fake/agy", "acp", "--login"],
+        });
+      }
+
+      // Async rejecting reload.
+      {
+        const { ctx } = fakeCtx();
+        const reload = vi.fn(() => Promise.reject(new Error("reload rejected")));
+        ctx.integration.reload = reload;
+        let resolveProbe!: (p: AgyProbe) => void;
+        const reg = await registerAgyAcpProvider(ctx, {
+          probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+          installer: async () => {},
+          store: new SessionStore(path.join(dir, "sessions-rejreload.json")),
+          pool: new AgyProcessPool(),
+          log: vi.fn(),
+          listModels: async () => ({ models: [], recognized: true }),
+          modelsStartupWaitMs: 0,
+        });
+        regs.push(reg);
+        resolveProbe(ready("/fake/agy"));
+        await reg.ready;
+        expect(reload).toHaveBeenCalledTimes(1);
+      }
+
+      // Synchronously throwing reload.
+      {
+        const { ctx } = fakeCtx();
+        const reload = vi.fn(() => {
+          throw new Error("sync reload boom");
+        });
+        ctx.integration.reload = reload;
+        let resolveProbe!: (p: AgyProbe) => void;
+        const reg = await registerAgyAcpProvider(ctx, {
+          probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+          installer: async () => {},
+          store: new SessionStore(path.join(dir, "sessions-syncreload.json")),
+          pool: new AgyProcessPool(),
+          log: vi.fn(),
+          listModels: async () => ({ models: [], recognized: true }),
+          modelsStartupWaitMs: 0,
+        });
+        regs.push(reg);
+        resolveProbe(ready("/fake/agy"));
+        await reg.ready;
+        expect(reload).toHaveBeenCalledTimes(1);
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("maps stored credentials to the agy auth method and api key", async () => {
@@ -817,9 +1148,29 @@ describe("registerAgyAcpProvider: integration and auth", () => {
     expect((await reg.deps.auth()).apiKey).toBe("AIza-test");
 
     active = { type: "credential", id: "c2", label: "v", method: "external" };
+    credential = { type: "external", methodID: "oauth-personal" };
+    expect((await reg.deps.auth()).method).toBe("oauth-personal");
+    expect((await reg.deps.auth()).apiKey).toBeUndefined();
+
+    credential = { type: "external", methodID: "oauth-business" };
+    expect((await reg.deps.auth()).method).toBe("oauth-business");
+    expect((await reg.deps.auth()).apiKey).toBeUndefined();
+
     credential = { type: "external", methodID: "agent-platform" };
     expect((await reg.deps.auth()).method).toBe("agent-platform");
     expect((await reg.deps.auth()).apiKey).toBeUndefined();
+
+    active = { type: "credential", id: "c3", label: "cmd", method: "command" };
+    credential = { type: "command", methodID: "oauth-business" };
+    expect((await reg.deps.auth()).method).toBe("oauth-business");
+    expect((await reg.deps.auth()).apiKey).toBeUndefined();
+
+    credential = { type: "command", methodID: "oauth-personal" };
+    expect((await reg.deps.auth()).method).toBe("oauth-personal");
+    expect((await reg.deps.auth()).apiKey).toBeUndefined();
+
+    credential = { type: "command", methodID: "bogus" };
+    expect((await reg.deps.auth()).method).toBe("oauth-personal");
 
     credential = { type: "external", methodID: "bogus" };
     expect((await reg.deps.auth()).method).toBe("oauth-personal");
@@ -1196,6 +1547,7 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(rec.statusCalls).toEqual([]);
     expect(log).not.toHaveBeenCalled();
     expect(rec.reload).not.toHaveBeenCalled();
+    expect(rec.integrationReload).not.toHaveBeenCalled();
 
     reg.deps.onAuthStatus?.("late auth failure");
     await new Promise((r) => setTimeout(r, 10));

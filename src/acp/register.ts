@@ -97,9 +97,23 @@ export async function registerAgyAcpProvider(
   let installing: Promise<void> | undefined;
   // After dispose, late results (probe, discovery, or session/new) never touch status or the catalog.
   let disposed = false;
+  let integrationRegistered = false;
+  let transformCalled = false;
+  let lastRenderedAgyPath: string | undefined;
+  let lastIntegrationAgyPath: string | undefined;
   const installers = new Map<string, () => Promise<void>>();
   const sessionCwds = new Map<string, string>();
   let cwdEpoch = 0;
+
+  const resolvedIntegrationAgyPath = (): string | undefined => (probe?.status === "ready" ? probe.path : undefined);
+  const reloadIntegration = () => {
+    if (typeof ctx.integration?.reload !== "function") return;
+    try {
+      void Promise.resolve(ctx.integration.reload()).catch(() => {});
+    } catch {
+      // Integration reload is best-effort.
+    }
+  };
 
   const setStatus = (next: AgyAcpStatus) => {
     if (disposed) return;
@@ -119,6 +133,13 @@ export async function registerAgyAcpProvider(
     if (disposed) return;
     probe = next;
     setStatus(statusFromProbe(next));
+    if (integrationRegistered) {
+      const nextPath = resolvedIntegrationAgyPath();
+      if (nextPath !== lastIntegrationAgyPath) {
+        lastIntegrationAgyPath = nextPath;
+        reloadIntegration();
+      }
+    }
   };
 
   const notify = (message: string) => {
@@ -296,7 +317,22 @@ export async function registerAgyAcpProvider(
 
   try {
     for (const reg of await registerCatalog(ctx, placeholderPackage(), () => registry.list())) track(reg);
-    track(await registerIntegration(ctx));
+    track(
+      await registerIntegration(ctx, () => {
+        const current = resolvedIntegrationAgyPath();
+        transformCalled = true;
+        lastRenderedAgyPath = current;
+        return current;
+      }),
+    );
+    if (!disposed) {
+      integrationRegistered = true;
+      const currentPath = resolvedIntegrationAgyPath();
+      lastIntegrationAgyPath = currentPath;
+      if (transformCalled && lastRenderedAgyPath !== currentPath) {
+        reloadIntegration();
+      }
+    }
 
     track(
       await ctx.aisdk?.hook("sdk", (event: any) => {
