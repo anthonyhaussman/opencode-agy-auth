@@ -67,6 +67,17 @@ function resultText(tc: AcpToolCall): string {
   return "";
 }
 
+/**
+ * Result for a built-in call agy reports as failed without output. agy does this
+ * for every other call of a parallel batch once one call is denied.
+ */
+export function cancelledCallText(toolName: string): string {
+  return (
+    `agy cancelled ${toolName} because another call in the same step was denied or failed. ` +
+    "Retry it; to read a path outside the workspace, use the OpenCode read tool."
+  );
+}
+
 const AGY_RETRY_LINE = /^\s*⚠ API error \(attempt \d+\): RESOURCE_EXHAUSTED \(code 429\)[^\n]*\s*$/;
 const AGY_RATE_LIMIT_LINE = /^\s*⚠ (RESOURCE_EXHAUSTED \(code 429\)[^\n]*?)\s*$/;
 
@@ -77,6 +88,8 @@ export class StreamMapper {
   private readonly providerCalls = new Map<string, string>();
   /** agy's final 429 message, set when agy gave up retrying a rate-limited request. */
   rateLimit?: string;
+  /** Provider-executed calls that failed since agy last wrote text. */
+  failedCalls: string[] = [];
 
   map(update: AcpSessionUpdate): MappedEvent {
     switch (update.sessionUpdate) {
@@ -114,6 +127,7 @@ export class StreamMapper {
   finish(): LanguageModelV3StreamPart[] {
     const parts = this.close();
     for (const [toolCallId, toolName] of this.providerCalls) {
+      this.failedCalls.push(toolName);
       parts.push({
         type: "tool-result",
         toolCallId,
@@ -135,6 +149,7 @@ export class StreamMapper {
 
   private chunk(kind: "text" | "reasoning", content: { type: string; text?: string }): LanguageModelV3StreamPart[] {
     if (content?.type !== "text" || !content.text) return [];
+    if (kind === "text") this.failedCalls = [];
     const parts: LanguageModelV3StreamPart[] = [];
     if (this.open?.kind !== kind) {
       parts.push(...this.close());
@@ -172,6 +187,8 @@ export class StreamMapper {
           input: inputJson(tc, cls),
           providerExecuted: true,
         });
+        // agy reports the siblings of a denied call as new calls that are already failed.
+        parts.push(...this.toolUpdate(tc));
         return { parts };
       }
     }
@@ -183,12 +200,15 @@ export class StreamMapper {
     if (tc.status !== "completed" && tc.status !== "failed") return [];
     this.providerCalls.delete(tc.toolCallId);
     const parts = this.close();
+    const failed = tc.status === "failed";
+    if (failed) this.failedCalls.push(toolName);
+    const text = resultText(tc);
     parts.push({
       type: "tool-result",
       toolCallId: tc.toolCallId,
       toolName,
-      result: resultText(tc),
-      ...(tc.status === "failed" ? { isError: true } : {}),
+      result: failed && text === "" ? cancelledCallText(toolName) : text,
+      ...(failed ? { isError: true } : {}),
     });
     return parts;
   }

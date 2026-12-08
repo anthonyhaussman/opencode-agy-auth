@@ -367,3 +367,12 @@ Observed on `compress` (DCP) calls after a large checkpoint replay; verified in 
 - Cause: `call_mcp_tool` takes a schemaless `Arguments` object, and the model only learns nested shapes from agy's schema cache (`~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/<tool>.json`). That cache is shared by every agy session and rewritten on each `tools/list`, so a session with a different tool set can remove a tool's schema (`compress.json` was missing when checked).
 - Flat tools (`read`, `shell`) survive because their argument names are guessable; `compress` nests objects inside an array.
 - Mitigation: `renderToolIndex()` now lists a compact signature per tool in the system prompt append (`src/acp/tool-signature.ts`, such as `compress(topic: string, content: [{startId: string, endId: string, summary: string}])`, capped at 300 characters), and bridge validation errors end with `Expected arguments: <signature>`. The model no longer depends on the shared cache.
+
+## Denied built-in call ends the turn (agy 1.5.26)
+
+Observed with `AGY_ACP_DEBUG=1` when the model read OpenCode skill files (`~/.cache/opencode/.../skills/<name>/*.md`, outside the workspace) with the built-in `read_file`:
+
+- agy auto-allows `read_file` inside the workspace and its own schema cache; any other path triggers `session/request_permission`, which the plugin rejects (`permission.ts`).
+- After the denial, agy fails every other call of the same parallel batch: each arrives as a new `tool_call` that is already `status: "failed"` with no output, even for workspace paths. agy then ends the prompt with `stopReason: "end_turn"` within milliseconds.
+- Before the fix, these calls got the generic `agy did not report a result` error and the step finished as `stop`, so OpenCode halted mid-task.
+- Mitigation: the tool index tells the model that `read_file` only works inside the workspace and to use the OpenCode `read` tool for other paths. `StreamMapper` closes calls that arrive already completed or failed, and failed calls without output explain the sibling cancellation. When a turn ends with failed built-in calls not followed by text, `language-model.ts` sends one follow-up prompt in the same step (at most once per step). The permission policy is unchanged.
