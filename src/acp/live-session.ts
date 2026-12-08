@@ -90,6 +90,8 @@ export class LiveTurn {
   interruptWrite?: Promise<void>;
   /** True once agy streamed answer text or a tool call (thinking alone does not count). */
   answered = false;
+  /** True while this turn carries previously deferred steering blocks not yet committed by a tool-calls pause. */
+  hasDeferred = false;
   /** Latest context use agy reported through `usage_update` (tokens). */
   contextUsed?: number;
 

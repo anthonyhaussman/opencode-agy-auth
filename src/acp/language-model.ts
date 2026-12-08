@@ -259,6 +259,21 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private async ensureModelBounded(
+    live: LiveSession,
+    abortSignal: AbortSignal | undefined,
+    out: Out,
+  ): Promise<boolean> {
+    const switching = live.ensureModel(this.modelId);
+    const waited = await waitBounded(switching, abortSignal);
+    if (waited.kind !== "done") {
+      void switching.catch(() => {});
+      out.error(abortSignal!.reason);
+      return false;
+    }
+    return true;
+  }
+
   private async run(o: LanguageModelV3CallOptions, warnings: SharedV3Warning[], ctx: CallContext, out: Out) {
     out.emit({ type: "stream-start", warnings });
     try {
@@ -298,9 +313,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
       const record = await deps.store.get(key);
-      // Resume only a cleanly finished agy session: an interrupted turn may have left partial state.
+      // Resume only a cleanly finished agy session: an interrupted or paused tool-call turn cannot be resumed.
       const resumeId =
-        record?.fingerprint === fingerprint && !record.interrupted ? record.agySessionId : undefined;
+        record?.fingerprint === fingerprint && !record.interrupted && !record.pendingTurn
+          ? record.agySessionId
+          : undefined;
       const acquired = await waitBounded(
         deps.pool.acquire(key, fingerprint, () => {
           created = true;
@@ -324,12 +341,15 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       // (unless the config changed, which decideSync reports).
       const fresh = created && !live.resumed && record?.fingerprint === fingerprint;
       const decision = decideSync(fresh ? undefined : record, o.prompt, fingerprint);
-      if (decision.kind !== "continue") live.takeDeferredBlocks();
+      if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
       const previous = live.turn;
+      const hasPendingTools =
+        decision.kind === "continue" && decision.toolResults.some((r) => live.pending.has(r.toolCallId));
       if (
         previous &&
-        (decision.kind !== "continue" || (decision.blocks.length > 0 && decision.toolResults.length === 0))
+        (decision.kind !== "continue" ||
+          (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
       ) {
         previous.detachAbort?.();
         live.cancelTurn();
@@ -354,7 +374,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         live.config.session.modelId = this.modelId;
         await live.openSession();
       }
-      if (!live.turn) await live.ensureModel(this.modelId);
+      if (!live.turn && !(await this.ensureModelBounded(live, o.abortSignal, out))) return;
       if (decision.kind === "continue") this.resolveToolResults(live, decision);
       await this.step(o, live, decision.blocks, out);
       return;
@@ -445,7 +465,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       const driven = await this.drive(o, live, resumedTurn, out);
       if (driven.kind !== "settled") {
         if (driven.kind === "tool-calls" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
-        else if (driven.kind === "detached" && priorDeferred.length > 0) live.deferBlocks(priorDeferred);
+        else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
         return;
       }
       last = driven.result;
@@ -455,7 +475,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         pendingBlocks = [nudge];
       }
     }
-    const blocks = cleanBlocks([...lateBlocks(live.pending.takeLateResults()), ...pendingBlocks]);
+    const lateResults = live.pending.takeLateResults();
+    const blocks = cleanBlocks([...lateBlocks(lateResults), ...pendingBlocks]);
     if (blocks.length === 0) {
       if (resumedTurn && !resumedTurn.answered) {
         await this.markInterrupted(live);
@@ -470,11 +491,30 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       return;
     }
+    const restorePending = () => {
+      if (!live.dead) {
+        if (priorDeferred.length > 0) live.deferBlocks(priorDeferred);
+        if (lateResults.length > 0) live.pending.requeueLateResults(lateResults);
+      }
+    };
     const nextPrefix = resumedTurn ? `${idPrefix}t${++live.turnSeq}-` : idPrefix;
-    await live.ensureModel(this.modelId);
+    try {
+      if (!(await this.ensureModelBounded(live, o.abortSignal, out))) {
+        restorePending();
+        return;
+      }
+    } catch (error) {
+      restorePending();
+      throw error;
+    }
     let turn = live.startTurn(blocks, nextPrefix);
+    if (priorDeferred.length > 0) turn.hasDeferred = true;
     let driven = await this.drive(o, live, turn, out);
-    if (driven.kind !== "settled") return;
+    if (driven.kind !== "settled") {
+      if (driven.kind === "tool-calls") turn.hasDeferred = false;
+      else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
+      return;
+    }
     // agy ends the turn after a denied built-in call: continue once so the task does not halt.
     const nudge = nudged ? undefined : failedCallsNudge(turn, driven.result);
     if (nudge) {
@@ -508,7 +548,6 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     turn: LiveTurn,
     out: Out,
   ): Promise<DriveResult> {
-    turn.answered = false;
     turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
     out.onCancel = () => turn.signal.fire();
     const outcome = await this.consume(turn, out);
@@ -516,7 +555,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     // The reader went away: leave the turn (and its queued parts) for the next call.
     if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
-      await this.writeRecord(live, o);
+      turn.answered = false;
+      await this.writeRecord(live, o, true);
       // agy reports prompt usage only at the end of the turn; usage_update gives the context in use so far.
       const usage = mapUsage(turn.contextUsed !== undefined ? { inputTokens: turn.contextUsed } : undefined);
       out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
@@ -597,7 +637,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     turn.signal.fire();
   }
 
-  private async writeRecord(live: LiveSession, o: LanguageModelV3CallOptions): Promise<void> {
+  private async writeRecord(live: LiveSession, o: LanguageModelV3CallOptions, pendingTurn = false): Promise<void> {
     const key = live.config.key;
     if (key === undefined) return;
     live.record = {
@@ -605,6 +645,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       fingerprint: live.config.fingerprint,
       messageHashes: o.prompt.filter((m) => m.role !== "system").map(hashMessage),
       interrupted: false,
+      ...(pendingTurn ? { pendingTurn: true } : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);

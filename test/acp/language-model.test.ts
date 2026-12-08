@@ -77,7 +77,7 @@ afterEach(async () => {
 });
 
 function harness(
-  steps: unknown[],
+  steps: unknown[] | { runs: unknown[][] },
   o: {
     env?: NodeJS.ProcessEnv;
     deps?: Partial<AgyAcpDeps>;
@@ -747,7 +747,7 @@ describe("AgyAcpLanguageModel", () => {
           [INIT, AUTH, NEW, THINK_ONLY, CLOSE],
           [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE],
         ],
-      } as never,
+      },
       { deps: { bridgeConnectTimeoutMs: 1 } },
     );
     const parts = await run(h, opts([system("Generate a title"), user("hello")], SIDE("title")));
@@ -759,7 +759,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("reports an empty reply when a side call answers with thinking only twice", async () => {
-    const h = harness({ runs: [[INIT, AUTH, NEW, THINK_ONLY, CLOSE], [INIT, AUTH, NEW, THINK_ONLY, CLOSE]] } as never, {
+    const h = harness({ runs: [[INIT, AUTH, NEW, THINK_ONLY, CLOSE], [INIT, AUTH, NEW, THINK_ONLY, CLOSE]] }, {
       deps: { bridgeConnectTimeoutMs: 1 },
     });
     const parts = await run(h, opts([system("Summarize"), user("hello")], SIDE("compaction")));
@@ -889,7 +889,7 @@ describe("AgyAcpLanguageModel", () => {
           [INIT, AUTH, NEW, THINK_ONLY, CLOSE],
           [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE],
         ],
-      } as never,
+      },
       { deps: { bridgeConnectTimeoutMs: 1 } },
     );
     let streamed!: Promise<LanguageModelV3StreamPart[]>;
@@ -1048,7 +1048,7 @@ describe("AgyAcpLanguageModel", () => {
           [INIT, AUTH, NEW, THINK_ONLY, CLOSE],
           [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE],
         ],
-      } as never,
+      },
       { deps: { log, bridgeConnectTimeoutMs: 1 } },
     );
     const parts = await run(h, opts([system("Generate a title"), user("hello")], { ...SIDE("title"), abortSignal: ac.signal }));
@@ -1606,7 +1606,76 @@ describe("AgyAcpLanguageModel", () => {
     expect(startIds).toEqual(["t1-text-0", "t2-text-0"]);
   });
 
-  it("clears stale deferred blocks on catch-up and does not re-defer after violation or abort", async () => {
+  it("preserves recorded deferred blocks across violation and catch-up, skips unrecorded steering, and clears on changed or dispose", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+        toolCall: { name: "run_command", toolCallId: "bad-1", rawInput: { cmd: "ls" } },
+        reply: { stopReason: "cancelled" },
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("recovered")],
+        reply: END,
+      },
+      CLOSE,
+      { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
+      { expect: "session/prompt", notify: [chunk("rewritten", "agent_message_chunk", "s2")], reply: END },
+    ]);
+    const h1 = [user("read a")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    // Call 2 commits "steer 1" into live.record and defers it while t2 pauses the turn.
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => claims(live.pending) >= 2);
+
+    // Call 3 hits a built-in violation while "steer 2" is unrecorded: "steer 1" survives, "steer 2" is not deferred.
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B"), user("steer 2")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toHaveLength(1);
+    expect(errorsOf(third)[0].error.message).toContain("run_command");
+
+    // Call 4 recovers via catch-up: "steer 1" is prepended in order ahead of the catch-up checkpoint.
+    const h4 = [...h3, user("recover")];
+    const fourth = await run(h, opts(h4, { tools: [READ_TOOL] }));
+    expect(errorsOf(fourth)).toEqual([]);
+    expect(finishOf(fourth).finishReason.unified).toBe("stop");
+    expect(live.takeDeferredBlocks()).toEqual([]);
+    const catchUpBlocks = promptTexts(h)[1]!;
+    expect(catchUpBlocks).toHaveLength(2);
+    expect(catchUpBlocks[0]).toBe("steer 1");
+    expect(catchUpBlocks[1]).toContain("<conversation-checkpoint>");
+    expect(catchUpBlocks[1]).toContain("steer 2");
+    expect(catchUpBlocks[1]).toContain("recover");
+    expect(catchUpBlocks[1]).not.toContain("steer 1");
+
+    // Rewriting history ("changed") clears deferred blocks before opening a fresh agy session.
+    live.deferBlocks([{ type: "text", text: "stale before rewrite" }]);
+    const fifth = await run(h, opts([user("edited history")], { tools: [READ_TOOL] }));
+    expect(errorsOf(fifth)).toEqual([]);
+    expect(finishOf(fifth).finishReason.unified).toBe("stop");
+    expect(live.takeDeferredBlocks()).toEqual([]);
+    expect(promptTexts(h)[2]).toEqual(["edited history"]);
+
+    // dispose also clears deferred blocks.
+    live.deferBlocks([{ type: "text", text: "before dispose" }]);
+    await live.dispose();
+    expect(live.takeDeferredBlocks()).toEqual([]);
+  });
+
+  it("does not defer unrecorded steering after a violation on the first resumed step", async () => {
     const claims = trackClaims();
     const h = harness([
       INIT,
@@ -1618,41 +1687,545 @@ describe("AgyAcpLanguageModel", () => {
         toolCall: { name: "run_command", toolCallId: "bad-1", rawInput: { cmd: "ls" } },
         reply: { stopReason: "cancelled" },
       },
-      {
-        expect: "session/prompt",
-        notify: [chunk("recovered")],
-        reply: END,
-      },
     ]);
     const h1 = [user("read a")];
-    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
-    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
     const live = h.deps.pool.get("ses-1")!;
     await waitFor(() => claims(live.pending) >= 1);
 
-    // Resumed turn hits a built-in violation while steering blocks are pending: must not re-defer.
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer lost on violation")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(errorsOf(second)).toHaveLength(1);
     expect(errorsOf(second)[0].error.message).toContain("run_command");
     expect(live.takeDeferredBlocks()).toEqual([]);
+  });
 
-    // Even if deferred blocks existed before a non-continue decision (catch-up), runLocked clears them.
-    live.deferBlocks([{ type: "text", text: "stale deferred" }]);
-    const h3 = [...h2, user("recover")];
+  it("preserves recorded deferred blocks across abort and prepends them ahead of catch-up recovery", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+        notifyAfter: [chunk("partial")],
+        waitCancel: true,
+        reply: { stopReason: "cancelled" },
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("recovered after abort")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => claims(live.pending) >= 2);
+
+    const ac = new AbortController();
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B"), user("steer 2")];
+    const { stream } = await h.model.doStream(opts(h3, { tools: [READ_TOOL], abortSignal: ac.signal }));
+    const reader = stream.getReader();
+    const abortedParts: LanguageModelV3StreamPart[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      abortedParts.push(value);
+      if (value.type === "text-delta") ac.abort(new Error("stop now"));
+    }
+    expect(errorsOf(abortedParts).map((e) => e.error.message)).toEqual(["stop now"]);
+
+    const h4 = [...h3, user("recover")];
+    const fourth = await run(h, opts(h4, { tools: [READ_TOOL] }));
+    expect(errorsOf(fourth)).toEqual([]);
+    expect(finishOf(fourth).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    const catchUpBlocks = promptTexts(h)[1]!;
+    expect(catchUpBlocks).toHaveLength(2);
+    expect(catchUpBlocks[0]).toBe("steer 1");
+    expect(catchUpBlocks[1]).toContain("<conversation-checkpoint>");
+    expect(catchUpBlocks[1]).toContain("steer 2");
+    expect(catchUpBlocks[1]).toContain("recover");
+    expect(catchUpBlocks[1]).not.toContain("steer 1");
+  });
+
+  it("clears deferred blocks on fresh session after process replacement", async () => {
+    const claims = trackClaims();
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("replayed", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+
+    // Process dies while paused on tool-calls (pendingTurn: true): must NOT resume, must open fresh session and replay all history.
+    await live.proc.dispose();
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
     const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(third)).toEqual([]);
     expect(finishOf(third).finishReason.unified).toBe("stop");
-    expect(live.takeDeferredBlocks()).toEqual([]);
-    const catchUpBlocks = promptTexts(h)[1]!;
-    expect(catchUpBlocks).toHaveLength(1);
-    expect(catchUpBlocks[0]).toContain("<conversation-checkpoint>");
-    expect(catchUpBlocks[0]).not.toContain("stale deferred");
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/resume")).toHaveLength(0);
+    expect(h.recv("session/new")).toHaveLength(2);
+    const replay = promptTexts(h)[1]!;
+    expect(replay).toHaveLength(1);
+    expect(replay[0]).toContain("<conversation-checkpoint>");
+    expect(replay[0]).toContain("steer 1");
+    expect(replay[0]).toContain("file B");
+    const finalRecord = await h.deps.store.get("ses-1");
+    expect(finalRecord?.agySessionId).toBe("s2");
+    expect(finalRecord?.interrupted).toBe(false);
+    expect(finalRecord?.pendingTurn).toBeUndefined();
+  });
 
-    // dispose also clears deferred blocks.
-    live.deferBlocks([{ type: "text", text: "before dispose" }]);
-    await live.dispose();
+  it("clears pendingTurn once a tool-calls turn settles so idle restart still uses session/resume", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            notifyAfter: [chunk("done")],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          PROMPT_OK,
+        ],
+      ],
+    });
+    const h1 = [user("read a")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBeUndefined();
+
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const h3 = [...h2, { role: "assistant" as const, content: [{ type: "text" as const, text: "done" }] }, user("next")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(promptTexts(h)[1]).toEqual(["next"]);
+  });
+
+  it("cancels detached follow-up steering turn on reattach and sends steering once without duplication", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("after t1")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("partial steer")],
+        waitCancel: true,
+        reply: { stopReason: "cancelled" },
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("steered once")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    // Call 2 resolves t1, drains tool turn, starts follow-up turn for "steer 1", then detaches.
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    const { stream } = await h.model.doStream(opts(h2, { tools: [READ_TOOL] }));
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta" && value.delta === "partial steer") break;
+    }
+    await reader.cancel();
+
+    // Call 3 reattaches with the same prompt: cancels the detached follow-up turn and sends "steer 1" once.
+    const raced = await Promise.race([
+      run(h, opts(h2, { tools: [READ_TOOL] })),
+      new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 1000)),
+    ]);
+    expect(raced).not.toBe("hung");
+    if (raced === "hung") return;
+    expect(errorsOf(raced)).toEqual([]);
+    expect(finishOf(raced).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    expect(h.recv("session/cancel")).toHaveLength(1);
+    expect(textOf(raced)).toBe("steered once");
+    expect(promptTexts(h)).toEqual([["read a"], ["steer 1"], ["steer 1"]]);
+  });
+
+  it("preserves priorDeferred without losing or duplicating when detaching mid-follow-up turn", async () => {
+    const claims = trackClaims();
+    for (const extraSteer of [false, true]) {
+      const h = harness([
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+          callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+          notifyAfter: [chunk("both done")],
+          reply: END,
+        },
+        {
+          expect: "session/prompt",
+          notify: [chunk("partial deferred")],
+          waitCancel: true,
+          reply: { stopReason: "cancelled" },
+        },
+        {
+          expect: "session/prompt",
+          notify: [chunk("deferred once")],
+          reply: END,
+        },
+      ]);
+      const h1 = [user("read a")];
+      await run(h, opts(h1, { tools: [READ_TOOL] }));
+      const live = h.deps.pool.get("ses-1")!;
+      await waitFor(() => claims(live.pending) >= 1);
+
+      const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+      const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+      expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+      await waitFor(() => claims(live.pending) >= 2);
+
+      const h3 = [
+        ...h2,
+        assistantCall("t2", { path: "b" }),
+        toolResult("t2", "file B"),
+        ...(extraSteer ? [user("steer 2")] : []),
+      ];
+      const { stream } = await h.model.doStream(opts(h3, { tools: [READ_TOOL] }));
+      const reader = stream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.type === "text-delta" && value.delta === "partial deferred") break;
+      }
+      await reader.cancel();
+
+      const raced = await Promise.race([
+        run(h, opts(h3, { tools: [READ_TOOL] })),
+        new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 1000)),
+      ]);
+      expect(raced).not.toBe("hung");
+      if (raced === "hung") return;
+      expect(errorsOf(raced)).toEqual([]);
+      expect(finishOf(raced).finishReason.unified).toBe("stop");
+      expect(h.starts()).toHaveLength(1);
+      expect(h.recv("session/cancel")).toHaveLength(1);
+      expect(textOf(raced)).toBe("deferred once");
+      const expectedBlocks = extraSteer ? ["steer 1", "steer 2"] : ["steer 1"];
+      expect(promptTexts(h)).toEqual([["read a"], expectedBlocks, expectedBlocks]);
+    }
+  });
+
+  it("finishes draining resumed tool turn without cancelling when detaching mid-tool-text with priorDeferred", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+        notifyAfter: [chunk("tool text")],
+        afterDelayMs: 60,
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("steer reply")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    await run(h, opts(h2, { tools: [READ_TOOL] }));
+    await waitFor(() => claims(live.pending) >= 2);
+
+    // Call 3 resolves t2, receives "tool text", then detaches before the tool turn finishes settling.
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
+    const { stream } = await h.model.doStream(opts(h3, { tools: [READ_TOOL] }));
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta" && value.delta === "tool text") break;
+    }
+    await reader.cancel();
+
+    // Call 4 reattaches with decisionBlocks = []: must NOT cancel the tool turn, then sends "steer 1" once.
+    const fourth = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(fourth)).toEqual([]);
+    expect(finishOf(fourth).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(promptTexts(h)).toEqual([["read a"], ["steer 1"]]);
+    expect(textOf(fourth)).toBe("steer reply");
+  });
+
+  it("does not re-defer priorDeferred or cancel on later detach after a deferred follow-up turn yields tool-calls", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+        notifyAfter: [chunk("both done")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "c" }, toolCallId: "t3" },
+        notifyAfter: [chunk("after t3")],
+        afterDelayMs: 60,
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    await run(h, opts(h2, { tools: [READ_TOOL] }));
+    await waitFor(() => claims(live.pending) >= 2);
+
+    // Call 3 drains t1/t2, sends "steer 1" in a follow-up turn, and pauses on t3 ("tool-calls").
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("tool-calls");
     expect(live.takeDeferredBlocks()).toEqual([]);
+    await waitFor(() => claims(live.pending) >= 3);
+
+    // Call 4 resolves t3, reads "after t3", and detaches before the turn finishes settling.
+    const h4 = [...h3, assistantCall("t3", { path: "c" }), toolResult("t3", "file C")];
+    const { stream } = await h.model.doStream(opts(h4, { tools: [READ_TOOL] }));
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta" && value.delta === "after t3") break;
+    }
+    await reader.cancel();
+
+    // Call 5 reattaches: must NOT cancel the settled-from-tool turn and must NOT resend "steer 1".
+    const fifth = await run(h, opts(h4, { tools: [READ_TOOL] }));
+    expect(errorsOf(fifth)).toEqual([]);
+    expect(finishOf(fifth).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(promptTexts(h)).toEqual([["read a"], ["steer 1"]]);
+  });
+
+  it("preserves priorDeferred and lateResults when session/set_model rejects mid-step", async () => {
+    const claims = trackClaims();
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+          callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+          reply: END,
+        },
+        { expect: "session/set_model", error: { code: -32603, message: "unsupported model" } },
+        { expect: "session/prompt", notify: [chunk("delivered")], reply: END },
+      ],
+      { deps: { softTimeoutMs: 40 } },
+    );
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    // Wait for t2 to soft-time-out so t2 becomes a late result when resolved in Call 3.
+    await waitFor(() => bridgeTexts(h)[1] === STILL_RUNNING_TEXT);
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "late B"), user("steer 2")];
+    const badModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const third = await collect((await badModel.doStream(opts(h3, { tools: [READ_TOOL] }))).stream);
+    expect(errorsOf(third)).toHaveLength(1);
+    expect(errorsOf(third)[0].error.message).toContain("unsupported model");
+
+    // Switching back to the valid model delivers lateResults, priorDeferred, and decisionBlocks once in order.
+    const fourth = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(fourth)).toEqual([]);
+    expect(finishOf(fourth).finishReason.unified).toBe("stop");
+    expect(textOf(fourth)).toBe("delivered");
+    expect(promptTexts(h)).toEqual([
+      ["read a"],
+      ['<tool-result id="t2">\nlate B\n</tool-result>', "steer 1", "steer 2"],
+    ]);
+  });
+
+  it("aborts promptly when session/set_model stalls in runLocked or step without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    extraCleanup.push(async () => {
+      process.off("unhandledRejection", onUnhandled);
+    });
+
+    // 1. Stalled session/set_model in runLocked (between turns).
+    {
+      const h = harness([
+        INIT,
+        AUTH,
+        NEW,
+        PROMPT_OK,
+        { expect: "session/set_model", delayMs: 120, error: { code: -32603, message: "late switch fail" } },
+      ]);
+      await run(h, opts([user("first")]));
+      const switched = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+      const ac = new AbortController();
+      const pending = collect(
+        (
+          await switched.doStream(
+            opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("second")], {
+              abortSignal: ac.signal,
+            }),
+          )
+        ).stream,
+      );
+      await waitFor(() => h.recv("session/set_model").length === 1);
+      ac.abort(new Error("abort runLocked switch"));
+      const raced = await Promise.race([
+        pending.then((parts) => ({ kind: "settled" as const, parts })),
+        new Promise<{ kind: "hung" }>((resolve) => setTimeout(() => resolve({ kind: "hung" }), 80)),
+      ]);
+      expect(raced.kind).toBe("settled");
+      if (raced.kind !== "settled") return;
+      expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort runLocked switch"]);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(unhandled).toEqual([]);
+    }
+
+    // 2. Stalled session/set_model in step() preserves priorDeferred and lateResults for recovery.
+    {
+      const claims = trackClaims();
+      const h = harness(
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+            reply: END,
+          },
+          { expect: "session/set_model", delayMs: 120, error: { code: -32603, message: "late step fail" } },
+          { expect: "session/prompt", notify: [chunk("after abort")], reply: END },
+        ],
+        { deps: { softTimeoutMs: 40 } },
+      );
+      const h1 = [user("read a")];
+      await run(h, opts(h1, { tools: [READ_TOOL] }));
+      const live = h.deps.pool.get("ses-1")!;
+      await waitFor(() => claims(live.pending) >= 1);
+
+      const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+      await run(h, opts(h2, { tools: [READ_TOOL] }));
+      await waitFor(() => bridgeTexts(h)[1] === STILL_RUNNING_TEXT);
+
+      const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "late B"), user("steer 2")];
+      const switched = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+      const ac = new AbortController();
+      const pending = collect((await switched.doStream(opts(h3, { tools: [READ_TOOL], abortSignal: ac.signal }))).stream);
+      await waitFor(() => h.recv("session/set_model").length === 1);
+      ac.abort(new Error("abort step switch"));
+
+      const raced = await Promise.race([
+        pending.then((parts) => ({ kind: "settled" as const, parts })),
+        new Promise<{ kind: "hung" }>((resolve) => setTimeout(() => resolve({ kind: "hung" }), 80)),
+      ]);
+      expect(raced.kind).toBe("settled");
+      if (raced.kind !== "settled") return;
+      expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort step switch"]);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(unhandled).toEqual([]);
+
+      const fourth = await run(h, opts(h3, { tools: [READ_TOOL] }));
+      expect(errorsOf(fourth)).toEqual([]);
+      expect(finishOf(fourth).finishReason.unified).toBe("stop");
+      expect(textOf(fourth)).toBe("after abort");
+      expect(promptTexts(h)).toEqual([
+        ["read a"],
+        ['<tool-result id="t2">\nlate B\n</tool-result>', "steer 1", "steer 2"],
+      ]);
+    }
   });
 
   it("does not re-defer steering blocks when a resumed turn is aborted", async () => {
@@ -1878,7 +2451,7 @@ describe("AgyAcpLanguageModel", () => {
             { expect: "session/prompt", notify: [chunk("ok", "agent_message_chunk", "s2")], reply: END },
           ],
         ],
-      } as never,
+      },
       { deps: { resolveCwd: async () => currentDir } },
     );
 
@@ -1977,7 +2550,7 @@ describe("AgyAcpLanguageModel", () => {
           PROMPT_OK,
         ],
       ],
-    } as never);
+    });
     const history = [user("hi")];
     await run(h, opts(history));
     const live = h.deps.pool.get("ses-1")!;

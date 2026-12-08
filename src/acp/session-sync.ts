@@ -12,6 +12,7 @@ export interface SessionRecord {
   fingerprint: string;
   messageHashes: string[];
   interrupted: boolean;
+  pendingTurn?: boolean;
   updatedAt: number;
 }
 
