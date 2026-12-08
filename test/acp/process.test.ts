@@ -116,6 +116,30 @@ describe("buildAgyEnv", () => {
   it("agent-platform sets ADC", () => {
     expect(buildAgyEnv({}, { ...o, authMethod: "agent-platform" }).AGY_ADC_AUTH).toBe("true");
   });
+  it("omitted bridge fields strip inherited bridge vars without mutating base", () => {
+    const base = {
+      A: "1",
+      AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp",
+      AGY_ACP_BRIDGE_TOKEN: "inherited-tok",
+    };
+    const strippedBoth = buildAgyEnv(base, { authMethod: "oauth-personal" });
+    expect("AGY_ACP_BRIDGE_URL" in strippedBoth).toBe(false);
+    expect("AGY_ACP_BRIDGE_TOKEN" in strippedBoth).toBe(false);
+    expect(strippedBoth.A).toBe("1");
+    expect(base).toEqual({
+      A: "1",
+      AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp",
+      AGY_ACP_BRIDGE_TOKEN: "inherited-tok",
+    });
+
+    const urlOnly = buildAgyEnv(base, { bridgeUrl: "http://127.0.0.1:1/mcp", authMethod: "oauth-personal" });
+    expect(urlOnly.AGY_ACP_BRIDGE_URL).toBe("http://127.0.0.1:1/mcp");
+    expect("AGY_ACP_BRIDGE_TOKEN" in urlOnly).toBe(false);
+
+    const tokenOnly = buildAgyEnv(base, { bridgeToken: "fresh-tok", authMethod: "oauth-personal" });
+    expect("AGY_ACP_BRIDGE_URL" in tokenOnly).toBe(false);
+    expect(tokenOnly.AGY_ACP_BRIDGE_TOKEN).toBe("fresh-tok");
+  });
 });
 
 describe("applyAgyAuthEnv", () => {

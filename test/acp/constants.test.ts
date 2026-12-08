@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   AGY_AGENT_NAME,
   AGY_PLUGIN_NAME,
+  AGY_SIDE_AGENT_NAME,
+  AGY_SIDE_SPAWN_ARGS,
   AGY_SPAWN_ARGS,
   ALLOWED_BUILTINS,
   BRIDGE_SERVER_KEY,
   BRIDGE_SERVER_NAME,
   MCP_HARD_TIMEOUT_MS,
   MCP_SOFT_TIMEOUT_MS,
+  SIDE_POOL_KEY,
   agyAcpDataDir,
   agyMcpSchemaDir,
 } from "../../src/acp/constants";
@@ -20,6 +23,9 @@ describe("acp constants", () => {
 
   it("uses the expected spawn args", () => {
     expect([...AGY_SPAWN_ARGS]).toEqual(["acp", "--agent", AGY_AGENT_NAME]);
+    expect(AGY_SIDE_AGENT_NAME).toBe("opencode-side");
+    expect([...AGY_SIDE_SPAWN_ARGS]).toEqual(["acp", "--agent", AGY_SIDE_AGENT_NAME]);
+    expect(SIDE_POOL_KEY).toBe("\0side");
   });
 
   it("soft timeout is below hard timeout", () => {
