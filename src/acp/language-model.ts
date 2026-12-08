@@ -28,6 +28,11 @@ type StepOutcome =
   | { kind: "aborted" }
   | { kind: "detached" };
 
+type DriveResult =
+  | { kind: "settled"; result: PromptResult }
+  | { kind: "paused" }
+  | { kind: "ended" };
+
 /** `"empty"`: agy ended the turn with thinking only and the caller asked to retry. */
 type StepResult = "empty" | undefined;
 
@@ -318,9 +323,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       // (unless the config changed, which decideSync reports).
       const fresh = created && !live.resumed && record?.fingerprint === fingerprint;
       const decision = decideSync(fresh ? undefined : record, o.prompt, fingerprint);
+      if (decision.kind !== "continue") live.takeDeferredBlocks();
 
       const previous = live.turn;
-      if (previous && (decision.kind !== "continue" || decision.blocks.length > 0)) {
+      if (
+        previous &&
+        (decision.kind !== "continue" || (decision.blocks.length > 0 && decision.toolResults.length === 0))
+      ) {
         previous.detachAbort?.();
         live.cancelTurn();
         const settled = await waitBounded(previous.done, o.abortSignal, deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS);
@@ -426,20 +435,24 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     retryEmpty = false,
     idPrefix = "",
   ): Promise<StepResult> {
+    let pendingBlocks = [...live.takeDeferredBlocks(), ...decisionBlocks];
     let last: PromptResult | undefined;
     let nudged = false;
     const resumedTurn = live.turn;
     if (resumedTurn) {
-      const settled = await this.drive(o, live, resumedTurn, out);
-      if (!settled) return;
-      last = settled;
-      const nudge = failedCallsNudge(resumedTurn, settled);
-      if (nudge && decisionBlocks.length === 0) {
+      const driven = await this.drive(o, live, resumedTurn, out);
+      if (driven.kind !== "settled") {
+        if (driven.kind === "paused" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
+        return;
+      }
+      last = driven.result;
+      const nudge = failedCallsNudge(resumedTurn, driven.result);
+      if (nudge && pendingBlocks.length === 0) {
         nudged = true;
-        decisionBlocks = [nudge];
+        pendingBlocks = [nudge];
       }
     }
-    const blocks = cleanBlocks([...lateBlocks(live.pending.takeLateResults()), ...decisionBlocks]);
+    const blocks = cleanBlocks([...lateBlocks(live.pending.takeLateResults()), ...pendingBlocks]);
     if (blocks.length === 0) {
       if (resumedTurn && !resumedTurn.answered) {
         await this.markInterrupted(live);
@@ -454,18 +467,18 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       return;
     }
-    const nextPrefix = resumedTurn ? `${idPrefix}next-` : idPrefix;
+    const nextPrefix = resumedTurn ? `${idPrefix}t${++live.turnSeq}-` : idPrefix;
     await live.ensureModel(this.modelId);
     let turn = live.startTurn(blocks, nextPrefix);
-    let result = await this.drive(o, live, turn, out);
-    if (!result) return;
+    let driven = await this.drive(o, live, turn, out);
+    if (driven.kind !== "settled") return;
     // agy ends the turn after a denied built-in call: continue once so the task does not halt.
-    const nudge = nudged ? undefined : failedCallsNudge(turn, result);
+    const nudge = nudged ? undefined : failedCallsNudge(turn, driven.result);
     if (nudge) {
       const first = turn;
-      turn = live.startTurn([nudge], `${nextPrefix}n-`);
-      result = await this.drive(o, live, turn, out);
-      if (!result) return;
+      turn = live.startTurn([nudge], `${idPrefix}t${++live.turnSeq}-`);
+      driven = await this.drive(o, live, turn, out);
+      if (driven.kind !== "settled") return;
       turn.answered ||= first.answered;
     }
     if (!turn.answered) {
@@ -475,38 +488,42 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       return;
     }
     await this.writeRecord(live, o);
-    out.emit({ type: "finish", finishReason: mapStopReason(result.stopReason), usage: mapUsage(result.usage) });
+    out.emit({
+      type: "finish",
+      finishReason: mapStopReason(driven.result.stopReason),
+      usage: mapUsage(driven.result.usage),
+    });
   }
 
   /**
-   * Streams one turn until it settles or yields to OpenCode. Returns the prompt
-   * result when the turn settled normally; otherwise the step was already ended.
+   * Streams one turn until it settles, pauses for OpenCode (`tool-calls` / `detached`),
+   * or ends with an error/abort.
    */
   private async drive(
     o: LanguageModelV3CallOptions,
     live: LiveSession,
     turn: LiveTurn,
     out: Out,
-  ): Promise<PromptResult | undefined> {
+  ): Promise<DriveResult> {
     turn.answered = false;
     turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
     out.onCancel = () => turn.signal.fire();
     const outcome = await this.consume(turn, out);
     out.onCancel = undefined;
     // The reader went away: leave the turn (and its queued parts) for the next call.
-    if (outcome.kind === "detached") return undefined;
+    if (outcome.kind === "detached") return { kind: "paused" };
     if (outcome.kind === "tool-calls") {
       await this.writeRecord(live, o);
       // agy reports prompt usage only at the end of the turn; usage_update gives the context in use so far.
       const usage = mapUsage(turn.contextUsed !== undefined ? { inputTokens: turn.contextUsed } : undefined);
       out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
-      return undefined;
+      return { kind: "paused" };
     }
     turn.detachAbort?.();
     if (outcome.kind === "aborted") {
       await turn.interruptWrite;
       out.error(turn.aborted);
-      return undefined;
+      return { kind: "ended" };
     }
     if (outcome.kind === "violation") {
       live.pending.rejectAll(`agy tool ${outcome.toolName} is not allowed`);
@@ -517,7 +534,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           `agy tried to use the built-in tool "${outcome.toolName}", which the google-agy-acp provider does not allow. The turn was cancelled.`,
         ),
       );
-      return undefined;
+      return { kind: "ended" };
     }
     live.turn = undefined;
     if (turn.settled!.error !== undefined) {
@@ -529,7 +546,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         if (key !== undefined && this.deps.pool.get(key) === live) await this.deps.pool.release(key);
       }
       out.error(error);
-      return undefined;
+      return { kind: "ended" };
     }
     const limit = turn.mapper.rateLimit;
     if (limit !== undefined) {
@@ -540,9 +557,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           `agy reported ${limit} agy already retried; wait for the quota to reset or switch model.`,
         ),
       );
-      return undefined;
+      return { kind: "ended" };
     }
-    return turn.settled!.result!;
+    return { kind: "settled", result: turn.settled!.result! };
   }
 
   private async consume(turn: LiveTurn, out: Out): Promise<StepOutcome> {

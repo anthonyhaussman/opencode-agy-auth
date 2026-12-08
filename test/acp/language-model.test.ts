@@ -1331,6 +1331,8 @@ describe("AgyAcpLanguageModel", () => {
     );
     const live = h.deps.pool.get("ses-1")!;
     live.callOrder.push("stale-order");
+    live.deferBlocks([]);
+    live.deferBlocks([{ type: "text", text: "stale steer" }]);
     live.pending.expect({ callId: "stale-pending", toolName: "read", input: { path: "p" } });
     const claimedPending = live.pending.claim("read", { path: "p" });
     live.pending.expect({ callId: "stale-late", toolName: "read", input: { path: "l" } });
@@ -1340,6 +1342,7 @@ describe("AgyAcpLanguageModel", () => {
     await live.openSession();
 
     expect(live.callOrder).toEqual([]);
+    expect(live.takeDeferredBlocks()).toEqual([]);
     const pendingResult = await Promise.race([
       claimedPending,
       new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 50)),
@@ -1462,6 +1465,279 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/cancel")).toHaveLength(1);
     expect(bridgeTexts(h)).toEqual([CANCELLED_TEXT]);
     expect(promptTexts(h)[1]).toEqual(["never mind"]);
+  });
+
+  it("delivers tool result without cancelling on [tool, user] steering and sends steering as follow-up turn", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("think 1", "agent_thought_chunk"), chunk("read done")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("think 2", "agent_thought_chunk"), chunk("steered reply")],
+        reply: END,
+      },
+    ]);
+    const history = [user("read a")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => claims(h.deps.pool.get("ses-1")!.pending) >= 1);
+
+    const second = await run(
+      h,
+      opts(
+        [...history, assistantCall("t1", { path: "a" }), toolResult("t1", "real file A"), user("now summarize")],
+        { tools: [READ_TOOL] },
+      ),
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(bridgeTexts(h)).toEqual(["real file A"]);
+    expect(promptTexts(h)).toEqual([["read a"], ["now summarize"]]);
+    expect(textOf(second)).toBe("read donesteered reply");
+    const startIds = second
+      .filter((p) => p.type === "text-start" || p.type === "reasoning-start")
+      .map((p: any) => p.id);
+    expect(startIds).toEqual(["reasoning-0", "text-1", "t1-reasoning-0", "t1-text-1"]);
+    expect((await h.deps.store.get("ses-1"))).toMatchObject({ interrupted: false });
+    expect((await h.deps.store.get("ses-1"))!.messageHashes).toHaveLength(4);
+  });
+
+  it("defers [tool, user] steering when the resumed turn emits a second tool call before settling", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        callMcps: [{ tool: "read", args: { path: "b" }, toolCallId: "t2" }],
+        notifyAfter: [chunk("both done")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("steered after both")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("focus on b")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    expect(second.find((p) => p.type === "tool-call")).toMatchObject({ toolCallId: "t2", toolName: "read" });
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(h.recv("session/prompt")).toHaveLength(1);
+    await waitFor(() => claims(live.pending) >= 2);
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(bridgeTexts(h)).toEqual(["file A", "file B"]);
+    expect(promptTexts(h)).toEqual([["read a"], ["focus on b"]]);
+    expect(textOf(third)).toBe("both donesteered after both");
+    const startIds = third.filter((p) => p.type === "text-start").map((p: any) => p.id);
+    expect(startIds).toEqual(["text-0", "t1-text-0"]);
+  });
+
+  it("emits unique part ids (t1-, t2-) across chained follow-up steering turns", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("after t1")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" },
+        notifyAfter: [chunk("after t2")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("final")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("start")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "A"), user("steer 1")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    expect(second.filter((p) => p.type === "text-start").map((p: any) => p.id)).toEqual(["text-0"]);
+    await waitFor(() => claims(live.pending) >= 2);
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B"), user("steer 2")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(bridgeTexts(h)).toEqual(["A", "B"]);
+    expect(promptTexts(h)).toEqual([["start"], ["steer 1"], ["steer 2"]]);
+    expect(textOf(third)).toBe("after t2final");
+    const startIds = third.filter((p) => p.type === "text-start").map((p: any) => p.id);
+    expect(startIds).toEqual(["t1-text-0", "t2-text-0"]);
+  });
+
+  it("clears stale deferred blocks on catch-up and does not re-defer after violation or abort", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        toolCall: { name: "run_command", toolCallId: "bad-1", rawInput: { cmd: "ls" } },
+        reply: { stopReason: "cancelled" },
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("recovered")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    // Resumed turn hits a built-in violation while steering blocks are pending: must not re-defer.
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer lost on violation")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toHaveLength(1);
+    expect(errorsOf(second)[0].error.message).toContain("run_command");
+    expect(live.takeDeferredBlocks()).toEqual([]);
+
+    // Even if deferred blocks existed before a non-continue decision (catch-up), runLocked clears them.
+    live.deferBlocks([{ type: "text", text: "stale deferred" }]);
+    const h3 = [...h2, user("recover")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(live.takeDeferredBlocks()).toEqual([]);
+    const catchUpBlocks = promptTexts(h)[1]!;
+    expect(catchUpBlocks).toHaveLength(1);
+    expect(catchUpBlocks[0]).toContain("<conversation-checkpoint>");
+    expect(catchUpBlocks[0]).not.toContain("stale deferred");
+
+    // dispose also clears deferred blocks.
+    live.deferBlocks([{ type: "text", text: "before dispose" }]);
+    await live.dispose();
+    expect(live.takeDeferredBlocks()).toEqual([]);
+  });
+
+  it("does not re-defer steering blocks when a resumed turn is aborted", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("partial")],
+        reply: undefined,
+      },
+      { expect: "session/cancel", reply: undefined },
+    ]);
+    const h1 = [user("read a")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    const ac = new AbortController();
+    const { stream } = await h.model.doStream(
+      opts([...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer aborted")], {
+        tools: [READ_TOOL],
+        abortSignal: ac.signal,
+      }),
+    );
+    const reader = stream.getReader();
+    const parts: LanguageModelV3StreamPart[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      if (value.type === "text-delta") ac.abort(new Error("stop steering"));
+    }
+    expect(errorsOf(parts).map((e) => e.error.message)).toEqual(["stop steering"]);
+    expect(live.takeDeferredBlocks()).toEqual([]);
+  });
+
+  it("composes model switching with [tool, user] steering before the follow-up turn", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("read done")],
+        reply: END,
+      },
+      { expect: "session/set_model", reply: {} },
+      {
+        expect: "session/prompt",
+        notify: [chunk("steered on new model")],
+        reply: END,
+      },
+    ]);
+    const history = [user("read a")];
+    await run(h, opts(history, { tools: [READ_TOOL] }));
+    await waitFor(() => claims(h.deps.pool.get("ses-1")!.pending) >= 1);
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts(
+            [...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("switch and steer")],
+            { tools: [READ_TOOL] },
+          ),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(bridgeTexts(h)).toEqual(["file A"]);
+    const methods = h
+      .entries()
+      .filter((e) => e.kind === "recv" && (e.message.method === "session/prompt" || e.message.method === "session/set_model"))
+      .map((e) => e.message.method);
+    expect(methods).toEqual(["session/prompt", "session/set_model", "session/prompt"]);
+    expect(promptTexts(h)).toEqual([["read a"], ["switch and steer"]]);
   });
 
   it("resolves per-session cwd via resolveCwd for both child process cwd and session/new cwd", async () => {
