@@ -1694,6 +1694,117 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.takeDeferredBlocks()).toEqual([]);
   });
 
+  it("preserves prior deferred blocks without duplicating unrecorded steering blocks on reader.cancel() mid-resumed-turn", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        callMcps: [
+          { tool: "read", args: { path: "b1" }, toolCallId: "t2a" },
+          { tool: "read", args: { path: "b2" }, toolCallId: "t2b" },
+        ],
+        notifyAfter: [chunk("all done")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("steered once")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read a")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 1);
+
+    // Call 2 commits "steer 1" into live.record and defers it while t2a/t2b pause the turn.
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => claims(live.pending) >= 3);
+
+    // Call 3 resolves only t2a and detaches mid-resumed-turn while waiting on t2b.
+    const twoCalls: LanguageModelV3Message = {
+      role: "assistant",
+      content: [
+        { type: "tool-call", toolCallId: "t2a", toolName: "read", input: { path: "b1" } },
+        { type: "tool-call", toolCallId: "t2b", toolName: "read", input: { path: "b2" } },
+      ],
+    };
+    const h3Partial = [...h2, twoCalls, toolResult("t2a", "file B1"), user("steer 2")];
+    const { stream } = await h.model.doStream(opts(h3Partial, { tools: [READ_TOOL] }));
+    const reader = stream.getReader();
+    await waitFor(() => bridgeTexts(h).includes("file B1"));
+    await reader.cancel();
+
+    // Call 4 reattaches with both tool results and the same "steer 2" message.
+    const h4 = [...h2, twoCalls, toolResult("t2a", "file B1"), toolResult("t2b", "file B2"), user("steer 2")];
+    const fourth = await run(h, opts(h4, { tools: [READ_TOOL] }));
+    expect(errorsOf(fourth)).toEqual([]);
+    expect(finishOf(fourth).finishReason.unified).toBe("stop");
+    expect(h.recv("session/cancel")).toHaveLength(0);
+    expect(bridgeTexts(h)).toEqual(["file A", "file B1", "file B2"]);
+    expect(promptTexts(h)).toEqual([["read a"], ["steer 1", "steer 2"]]);
+    expect(textOf(fourth)).toBe("all donesteered once");
+  });
+
+  it("does not leak unrecorded steering blocks into a pure interruption after reader.cancel() mid-resumed-turn", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcps: [
+          { tool: "read", args: { path: "a" }, toolCallId: "t1a" },
+          { tool: "read", args: { path: "b" }, toolCallId: "t1b" },
+        ],
+        reply: { stopReason: "cancelled" },
+      },
+      {
+        expect: "session/prompt",
+        notify: [chunk("interrupted ok")],
+        reply: END,
+      },
+    ]);
+    const h1 = [user("read both")];
+    const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live.pending) >= 2);
+
+    const twoCalls: LanguageModelV3Message = {
+      role: "assistant",
+      content: [
+        { type: "tool-call", toolCallId: "t1a", toolName: "read", input: { path: "a" } },
+        { type: "tool-call", toolCallId: "t1b", toolName: "read", input: { path: "b" } },
+      ],
+    };
+    const h2 = [...h1, twoCalls, toolResult("t1a", "file A"), user("stale steer")];
+    const { stream } = await h.model.doStream(opts(h2, { tools: [READ_TOOL] }));
+    const reader = stream.getReader();
+    await waitFor(() => bridgeTexts(h).includes("file A"));
+    await reader.cancel();
+
+    // Next call replaces the prompt with a pure interruption without "stale steer".
+    const h3 = [...h1, twoCalls, user("never mind")];
+    const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+    expect(h.recv("session/cancel")).toHaveLength(1);
+    expect(bridgeTexts(h)).toEqual(["file A", CANCELLED_TEXT]);
+    expect(promptTexts(h)).toEqual([["read both"], ["never mind"]]);
+    expect(textOf(third)).toBe("interrupted ok");
+  });
+
   it("composes model switching with [tool, user] steering before the follow-up turn", async () => {
     const claims = trackClaims();
     const h = harness([
