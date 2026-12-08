@@ -143,6 +143,22 @@ function lateBlocks(late: Array<{ callId: string; outcome: ToolOutcome }>): AcpC
   ]);
 }
 
+/**
+ * Follow-up prompt for a turn agy ended right after built-in calls failed
+ * (agy stops the turn once a call of a parallel batch is denied).
+ */
+function failedCallsNudge(turn: LiveTurn, result: PromptResult): AcpContentBlock | undefined {
+  const failed = turn.mapper.failedCalls;
+  if (result.stopReason !== "end_turn" || failed.length === 0) return undefined;
+  return {
+    type: "text",
+    text:
+      `agy ended your turn after these built-in calls failed: ${[...new Set(failed)].join(", ")}. ` +
+      "Continue the task. The built-in read_file only works inside the workspace; to read any other path, " +
+      "use the OpenCode read tool through call_mcp_tool.",
+  };
+}
+
 export class AgyAcpLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3" as const;
   readonly provider = AGY_ACP_PROVIDER_ID;
@@ -377,10 +393,17 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     retryEmpty = false,
   ): Promise<StepResult> {
     let last: PromptResult | undefined;
+    let nudged = false;
     if (live.turn) {
-      const settled = await this.drive(o, live, live.turn, out);
+      const drained = live.turn;
+      const settled = await this.drive(o, live, drained, out);
       if (!settled) return;
       last = settled;
+      const nudge = failedCallsNudge(drained, settled);
+      if (nudge && decisionBlocks.length === 0) {
+        nudged = true;
+        decisionBlocks = [nudge];
+      }
     }
     const blocks = cleanBlocks([...lateBlocks(live.pending.takeLateResults()), ...decisionBlocks]);
     if (blocks.length === 0) {
@@ -392,9 +415,18 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       });
       return;
     }
-    const turn = live.startTurn(blocks);
-    const result = await this.drive(o, live, turn, out);
+    let turn = live.startTurn(blocks);
+    let result = await this.drive(o, live, turn, out);
     if (!result) return;
+    // agy ends the turn after a denied built-in call: continue once so the task does not halt.
+    const nudge = nudged ? undefined : failedCallsNudge(turn, result);
+    if (nudge) {
+      const first = turn;
+      turn = live.startTurn([nudge]);
+      result = await this.drive(o, live, turn, out);
+      if (!result) return;
+      turn.answered ||= first.answered;
+    }
     if (!turn.answered) {
       await this.markInterrupted(live);
       if (retryEmpty) return "empty";

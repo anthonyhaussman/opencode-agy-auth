@@ -729,6 +729,80 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
   });
 
+  const toolUpdate = (update: Record<string, unknown>) => ({
+    method: "session/update",
+    params: { sessionId: "s1", update },
+  });
+  const DENIED_BATCH = {
+    expect: "session/prompt",
+    notify: [
+      toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r1", name: "read_file", rawInput: { Path: "/x/a.md" } }),
+      toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "r1", status: "failed", rawOutput: "user denied permission" }),
+      toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r2", name: "read_file", status: "failed", rawInput: { Path: "/x/b.md" } }),
+    ],
+    reply: END,
+  };
+
+  it("continues once in the same step when agy ends the turn after a denied read_file batch", async () => {
+    const h = harness([INIT, AUTH, NEW, DENIED_BATCH, PROMPT_OK]);
+    const parts = await run(h, opts([user("hello")]));
+    expect(errorsOf(parts)).toHaveLength(0);
+    expect(textOf(parts)).toBe("ok");
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    const prompts = h.recv("session/prompt");
+    expect(prompts).toHaveLength(2);
+    const nudge = JSON.stringify(prompts[1].message.params.prompt);
+    expect(nudge).toContain("read_file");
+    expect(nudge).toContain("OpenCode read tool");
+    const results = parts.filter((p) => p.type === "tool-result") as any[];
+    expect(results.map((r) => r.toolCallId)).toEqual(["r1", "r2"]);
+  });
+
+  it("continues only once per step", async () => {
+    const again = {
+      ...DENIED_BATCH,
+      notify: [toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r3", name: "read_file", status: "failed" })],
+    };
+    const h = harness([INIT, AUTH, NEW, DENIED_BATCH, again]);
+    const parts = await run(h, opts([user("hello")]));
+    expect(h.recv("session/prompt")).toHaveLength(2);
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+  });
+
+  it("continues once when a resumed turn ends after a denied read_file batch", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: DENIED_BATCH.notify,
+        reply: END,
+      },
+      PROMPT_OK,
+    ]);
+    const history = [user("read a")];
+    await run(h, opts(history, { tools: [READ_TOOL] }));
+    const second = await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(errorsOf(second)).toHaveLength(0);
+    expect(textOf(second)).toBe("ok");
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    const prompts = h.recv("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(JSON.stringify(prompts[1].message.params.prompt)).toContain("OpenCode read tool");
+  });
+
+  it("does not continue when agy answered after the failed call", async () => {
+    const h = harness([INIT, AUTH, NEW, { ...DENIED_BATCH, notify: [...DENIED_BATCH.notify, chunk("cannot read it")] }]);
+    const parts = await run(h, opts([user("hello")]));
+    expect(h.recv("session/prompt")).toHaveLength(1);
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+  });
+
   it("replaces the caller system prompt in compaction side calls", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective")], reply: END }, CLOSE], {
       deps: { bridgeConnectTimeoutMs: 1 },

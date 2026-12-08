@@ -142,6 +142,8 @@ export function renderToolIndex(tools: BridgeToolDef[]): string {
   return [
     "OpenCode tools are available through the call_mcp_tool built-in with ServerName opencode-bridge_bridge. " +
       "Pass the tool arguments in Arguments, following each signature below (? marks optional; [T] is an array of T). " +
+      "The built-in read_file only works inside the workspace; to read any other path (skill files, ~/.cache, ...) " +
+      "use the OpenCode read tool. " +
       "Available tools:",
     ...lines,
   ].join("\n");

@@ -123,6 +123,12 @@ describe("renderCheckpoint / renderToolIndex", () => {
     expect(renderToolIndex([])).toBe("");
   });
 
+  it("tool index steers out-of-workspace reads to the OpenCode read tool", () => {
+    const out = renderToolIndex([{ name: "read", inputSchema: {} }]);
+    expect(out).toContain("built-in read_file only works inside the workspace");
+    expect(out).toContain("OpenCode read tool");
+  });
+
   it("tool index shows argument shapes", () => {
     const out = renderToolIndex([
       {
