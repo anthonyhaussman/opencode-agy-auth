@@ -18,7 +18,7 @@ import {
   type AgyAcpDeps,
 } from "../../src/acp/language-model";
 import { McpBridge, PendingTools } from "../../src/acp/mcp-bridge";
-import { openCodeToolOutputDir } from "../../src/acp/permission";
+import { decidePermission, openCodeToolOutputDir } from "../../src/acp/permission";
 import { AgyProcessPool } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
@@ -1550,24 +1550,25 @@ describe("AgyAcpLanguageModel", () => {
     // 2. Direct permissionHandler check: rejects even a valid tool-output read_file and falls back to cancelled when reject_once is absent.
     const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
     const handler = (warm.proc as any).permissionHandler as (req: any) => any;
+    vi.stubEnv("XDG_DATA_HOME", h.dir);
+    extraCleanup.push(async () => {
+      vi.unstubAllEnvs();
+    });
     const outDir = openCodeToolOutputDir(process.env);
     mkdirSync(outDir, { recursive: true });
-    const outFile = path.join(outDir, `side-perm-test-${process.pid}-${Date.now()}.txt`);
+    const outFile = path.join(outDir, "side-perm-test.txt");
     writeFileSync(outFile, "secret");
-    extraCleanup.push(async () => {
-      try {
-        (await import("node:fs")).rmSync(outFile, { force: true });
-      } catch {}
-    });
 
-    const deniedRead = await handler({
+    const readReq = {
       sessionId: "s1",
       toolCall: { toolCallId: "rf-1", name: "read_file", rawInput: { Path: outFile } },
       options: [
-        { optionId: "allow", kind: "allow_once" },
-        { optionId: "deny", kind: "reject_once" },
+        { optionId: "allow", kind: "allow_once" as const },
+        { optionId: "deny", kind: "reject_once" as const },
       ],
-    });
+    };
+    expect(decidePermission(readReq).allowed).toBe(true);
+    const deniedRead = await handler(readReq);
     expect(deniedRead).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("read_file"));
 
