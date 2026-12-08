@@ -48,6 +48,23 @@ describe("agy 429 chat text", () => {
     expect(m.rateLimit).toBe("RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).");
   });
 
+  it.each([
+    ["\n⚠ 5-hour usage limit reached\n", "5-hour usage limit reached"],
+    ["\n⚠ 5-hour third-party usage limit reached\n", "5-hour third-party usage limit reached"],
+    ["\n⚠ Usage limit reached. Try again later.\n", "Usage limit reached. Try again later."],
+  ])("records rolling usage limit warning %j instead of emitting it", (chunkText, expected) => {
+    const m = new StreamMapper();
+    expect(m.map(msg(chunkText)).parts).toEqual([]);
+    expect(m.rateLimit).toBe(expected);
+  });
+
+  it("leaves ordinary text mentioning usage limit reached alone", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg("The 5-hour usage limit reached error stops retries.")).parts).toHaveLength(2);
+    expect(m.map(msg("\n⚠ Note: check usage limit reached docs\n")).parts).toHaveLength(1);
+    expect(m.rateLimit).toBeUndefined();
+  });
+
   it("leaves ordinary text mentioning 429 alone", () => {
     const m = new StreamMapper();
     expect(m.map(msg("HTTP 429 means too many requests")).parts).toHaveLength(2);

@@ -80,14 +80,15 @@ export function cancelledCallText(toolName: string): string {
 
 const AGY_RETRY_LINE =
   /^\s*⚠ API error \(attempt \d+\): (?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|OVERLOADED|[^\n]*\bcode (?:429|500|502|503|504)\b)[^\n]*\s*$/;
-const AGY_RATE_LIMIT_LINE = /^\s*⚠ (RESOURCE_EXHAUSTED \(code 429\)[^\n]*?)\s*$/;
+const AGY_RATE_LIMIT_LINE =
+  /^\s*⚠ ((?:RESOURCE_EXHAUSTED \(code 429\)|(?:5-hour (?:third-party )?)?[Uu]sage limit reached)[^\n]*?)\s*$/;
 
 export class StreamMapper {
   private open?: { kind: "text" | "reasoning"; id: string };
   private counter = 0;
   private readonly seen = new Set<string>();
   private readonly providerCalls = new Map<string, string>();
-  /** agy's final 429 message, set when agy gave up retrying a rate-limited request. */
+  /** agy's final 429 or usage-limit message, set when agy stopped on a quota/rate limit. */
   rateLimit?: string;
   /** Provider-executed calls that failed since agy last wrote text. */
   failedCalls: string[] = [];

@@ -454,6 +454,20 @@ describe("AgyAcpLanguageModel", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0].error.code).toBe("rate_limited");
     expect(errors[0].error.message).toContain("RESOURCE_EXHAUSTED (code 429)");
+    expect(errors[0].error.message).toContain("agy already retried");
+    expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
+    expect(finishOf(parts)).toBeUndefined();
+    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+  });
+
+  it("reports agy's 5-hour usage limit warning as rate_limited without claiming a retry", async () => {
+    const final = "\n⚠ 5-hour usage limit reached\n";
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk(final)], reply: END }]);
+    const parts = await run(h, opts([user("hi")]));
+    const errors = errorsOf(parts);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.code).toBe("rate_limited");
+    expect(errors[0].error.message).toBe("agy reported 5-hour usage limit reached. Wait for the quota to reset or switch model.");
     expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
     expect(finishOf(parts)).toBeUndefined();
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
