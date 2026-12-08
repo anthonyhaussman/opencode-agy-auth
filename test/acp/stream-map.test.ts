@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ALLOWED_BUILTINS } from "../../src/acp/constants";
 import {
   StreamMapper,
+  cancelledCallText,
   classifyToolCall,
   mapStopReason,
   mapUsage,
@@ -214,6 +215,40 @@ describe("builtins", () => {
     const tc: AcpSessionUpdate = { sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" };
     m.map(tc);
     expect(m.map(tc).parts).toEqual([]);
+  });
+
+  it("closes a builtin call that arrives already failed with the sibling-cancel text", () => {
+    const m = new StreamMapper();
+    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "read_file", status: "failed" });
+    expect(ev.parts).toHaveLength(2);
+    expect(ev.parts[1]).toEqual({
+      type: "tool-result",
+      toolCallId: "c",
+      toolName: "read_file",
+      result: cancelledCallText("read_file"),
+      isError: true,
+    });
+    expect(cancelledCallText("read_file")).toContain("OpenCode read tool");
+    expect(m.finish()).toEqual([]);
+  });
+
+  it("closes a builtin call that arrives already completed with its output", () => {
+    const m = new StreamMapper();
+    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "read_file", status: "completed", rawOutput: "body" });
+    expect(ev.parts[1]).toEqual({ type: "tool-result", toolCallId: "c", toolName: "read_file", result: "body" });
+    expect(m.failedCalls).toEqual([]);
+  });
+
+  it("tracks failed provider calls not followed by text", () => {
+    const m = new StreamMapper();
+    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "failed", rawOutput: "denied" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file", status: "failed" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "list_resources" });
+    m.finish();
+    expect(m.failedCalls).toEqual(["read_file", "read_file", "list_resources"]);
+    m.map(msg("recovered"));
+    expect(m.failedCalls).toEqual([]);
   });
 });
 
