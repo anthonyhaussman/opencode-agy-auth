@@ -490,4 +490,47 @@ describe("PendingTools", () => {
     pending.rejectAll(CANCELLED_TEXT);
     expect(pending.resolve("a", { text: "x", isError: false })).toBe(false);
   });
+
+  it("has reports whether a callId is currently tracked", async () => {
+    const pending = new PendingTools({ softTimeoutMs: 5 });
+    expect(pending.has("a")).toBe(false);
+    pending.expect({ callId: "a", toolName: "read", input: {} });
+    expect(pending.has("a")).toBe(true);
+
+    // Timed-out calls stay tracked until their late result resolves them.
+    await pending.claim("read", {});
+    expect(pending.has("a")).toBe(true);
+    pending.resolve("a", { text: "late", isError: false });
+    expect(pending.has("a")).toBe(false);
+
+    // Normal resolve removes the entry immediately once claimed.
+    pending.expect({ callId: "b", toolName: "read", input: {} });
+    const claimed = pending.claim("read", {});
+    expect(pending.has("b")).toBe(true);
+    pending.resolve("b", { text: "ok", isError: false });
+    await claimed;
+    expect(pending.has("b")).toBe(false);
+  });
+
+  it("requeueLateResults prepends items ahead of newly arrived late results", async () => {
+    const pending = new PendingTools({ softTimeoutMs: 5 });
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "1" } });
+    pending.expect({ callId: "t2", toolName: "read", input: { path: "2" } });
+    await Promise.all([pending.claim("read", { path: "1" }), pending.claim("read", { path: "2" })]);
+
+    pending.resolve("t1", { text: "first", isError: false });
+    const taken = pending.takeLateResults();
+    expect(taken).toEqual([{ callId: "t1", outcome: { text: "first", isError: false } }]);
+
+    // A newer late result arrives before the earlier ones are requeued.
+    pending.resolve("t2", { text: "second", isError: false });
+    pending.requeueLateResults([]);
+    pending.requeueLateResults(taken);
+
+    expect(pending.takeLateResults()).toEqual([
+      { callId: "t1", outcome: { text: "first", isError: false } },
+      { callId: "t2", outcome: { text: "second", isError: false } },
+    ]);
+    expect(pending.takeLateResults()).toEqual([]);
+  });
 });

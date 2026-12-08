@@ -192,6 +192,8 @@ async function runStep(step, message) {
   if (!cancelled && step.callMcps) cancelled = await runCallMcps(sessionId, step.callMcps);
   if (!cancelled && step.toolCall) cancelled = await runToolCall(sessionId, step.toolCall);
   if (!cancelled) for (const n of step.notifyAfter ?? []) send({ jsonrpc: "2.0", method: n.method, params: n.params });
+  if (!cancelled && step.afterDelayMs) await sleep(step.afterDelayMs);
+  if (!cancelled && step.waitCancel) await nextMatching("session/cancel");
   if (message.id !== undefined) {
     if (cancelled) send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } });
     else if (step.error) send({ jsonrpc: "2.0", id: message.id, error: step.error });

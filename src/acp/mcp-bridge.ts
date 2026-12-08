@@ -80,6 +80,10 @@ export class PendingTools {
     return this.entries.size;
   }
 
+  has(callId: string): boolean {
+    return this.entries.has(callId);
+  }
+
   expect(call: BridgeCall): void {
     this.entries.set(call.callId, {
       callId: call.callId,
@@ -177,6 +181,10 @@ export class PendingTools {
     const out = this.late;
     this.late = [];
     return out;
+  }
+
+  requeueLateResults(items: Array<{ callId: string; outcome: ToolOutcome }>): void {
+    if (items.length > 0) this.late.unshift(...items);
   }
 }
 

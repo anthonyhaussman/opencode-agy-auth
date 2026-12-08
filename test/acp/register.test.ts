@@ -1636,4 +1636,168 @@ describe("registerAgyAcpProvider: events and per-session cwd", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("ignores stale in-flight session.get results after session.moved or session.deleted", async () => {
+    // 1. Stale session.get after session.moved must not overwrite the moved cwd.
+    {
+      const events = createEventStream();
+      const dirA = mkdtempSync(path.join(os.tmpdir(), "agy-race-a-"));
+      const dirB = mkdtempSync(path.join(os.tmpdir(), "agy-race-b-"));
+      let resolveGet!: (v: any) => void;
+      const sessionGet = vi.fn(() => new Promise((r) => (resolveGet = r)));
+      const { ctx } = fakeCtx();
+      ctx.event = { subscribe: events.subscribe };
+      ctx.session.get = sessionGet;
+      const pool = new AgyProcessPool<any>();
+      const releaseSpy = vi.spyOn(pool, "release");
+
+      const reg = await register(ctx, { pool });
+      const inflight = reg.deps.resolveCwd!("ses-race");
+      await vi.waitFor(() => expect(sessionGet).toHaveBeenCalledTimes(1));
+
+      events.push({ type: "session.moved", data: { sessionID: "ses-race", location: { directory: dirB } } });
+      await vi.waitFor(() => expect(releaseSpy).toHaveBeenCalledWith("ses-race"));
+
+      resolveGet({ location: { directory: dirA } });
+      expect(await inflight).toBe(dirB);
+      expect(await reg.deps.resolveCwd!("ses-race")).toBe(dirB);
+    }
+
+    // 2. Stale session.get after session.deleted must not repopulate the cache.
+    {
+      const events = createEventStream();
+      const dirA = mkdtempSync(path.join(os.tmpdir(), "agy-race-del-"));
+      let resolveGet!: (v: any) => void;
+      const sessionGet = vi.fn(() => new Promise((r) => (resolveGet = r)));
+      const { ctx } = fakeCtx();
+      ctx.event = { subscribe: events.subscribe };
+      ctx.session.get = sessionGet;
+      const pool = new AgyProcessPool<any>();
+      const releaseSpy = vi.spyOn(pool, "release");
+
+      const reg = await register(ctx, { pool });
+      const inflight = reg.deps.resolveCwd!("ses-del");
+      await vi.waitFor(() => expect(sessionGet).toHaveBeenCalledTimes(1));
+
+      events.push({ type: "session.deleted", data: { sessionID: "ses-del" } });
+      await vi.waitFor(() => expect(releaseSpy).toHaveBeenCalledWith("ses-del"));
+
+      resolveGet({ location: { directory: dirA } });
+      expect(await inflight).toBeUndefined();
+
+      // Cache remained empty, so a fresh lookup queries ctx.session.get again.
+      sessionGet.mockResolvedValueOnce(undefined);
+      expect(await reg.deps.resolveCwd!("ses-del")).toBeUndefined();
+      expect(sessionGet).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("handles pool.disposeAll rejection on location.shutdown without unhandled rejections and still clears cwd cache", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const events = createEventStream();
+      const log = vi.fn();
+      const pool = new AgyProcessPool<any>();
+      vi.spyOn(pool, "disposeAll").mockRejectedValueOnce(new Error("dispose boom"));
+      const sesDir = mkdtempSync(path.join(os.tmpdir(), "agy-shut-"));
+      const { ctx } = fakeCtx();
+      ctx.event = { subscribe: events.subscribe };
+      ctx.session.get = vi.fn(async () => ({ location: { directory: sesDir } }));
+
+      const reg = await register(ctx, { pool, log });
+      expect(await reg.deps.resolveCwd!("ses-1")).toBe(sesDir);
+
+      events.push({ type: "location.shutdown", data: {} });
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("pool dispose failed: dispose boom")),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+
+      // sessionCwds was cleared despite pool.disposeAll rejecting.
+      ctx.session.get.mockResolvedValueOnce(undefined);
+      expect(await reg.deps.resolveCwd!("ses-1")).toBeUndefined();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("still deletes SessionStore records when pool.release rejects on session.deleted or session.moved", async () => {
+    for (const type of ["session.deleted", "session.moved"] as const) {
+      const events = createEventStream();
+      const log = vi.fn();
+      const pool = new AgyProcessPool<any>();
+      vi.spyOn(pool, "release").mockRejectedValueOnce(new Error("release failed"));
+      const store = new SessionStore(path.join(dir, `sessions-${type}.json`));
+      await store.set("ses-1", {
+        agySessionId: "agy-1",
+        fingerprint: "fp-1",
+        messageHashes: [],
+        interrupted: false,
+        updatedAt: Date.now(),
+      });
+      const { ctx } = fakeCtx();
+      ctx.event = { subscribe: events.subscribe };
+
+      await register(ctx, { pool, store, log });
+      events.push({ type, data: { sessionID: "ses-1", location: { directory: dir } } });
+
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("release failed")));
+      expect(await store.get("ses-1")).toBeUndefined();
+    }
+  });
+
+  it("does not trigger a redundant second probe/discover on deps.auth() after credential.switched or credential.updated", async () => {
+    const events = createEventStream();
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+    const probe = vi.fn(async () => ready());
+    const listModels = vi.fn(async () => ({ models: [{ modelId: "m1" }], recognized: true }));
+
+    const reg = await register(ctx, { probe, listModels });
+    await reg.modelsReady;
+    await reg.deps.auth();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(listModels).toHaveBeenCalledTimes(1);
+
+    // Switch credential and notify via event bus.
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "AIza-first" };
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(2));
+    expect(probe).toHaveBeenCalledTimes(2);
+
+    // Next deps.auth() already sees the updated lastIdentity and must NOT re-probe or re-discover.
+    const auth1 = await reg.deps.auth();
+    expect(auth1.method).toBe("gemini-api-key");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(listModels).toHaveBeenCalledTimes(2);
+
+    // Rotate key and notify via credential.updated.
+    credential = { type: "key", key: "AIza-second" };
+    events.push({ type: "credential.updated", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(3));
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    const auth2 = await reg.deps.auth();
+    expect(auth2.apiKey).toBe("AIza-second");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(listModels).toHaveBeenCalledTimes(3);
+  });
+
+  it("allows depOverrides.resolveCwd to override the default ctx.session.get resolver", async () => {
+    const customDir = mkdtempSync(path.join(os.tmpdir(), "agy-override-cwd-"));
+    const resolveCwd = vi.fn(async () => customDir);
+    const { ctx } = fakeCtx();
+    ctx.session.get = vi.fn(async () => ({ location: { directory: "/should/not/be/used" } }));
+
+    const reg = await register(ctx, { resolveCwd });
+    expect(await reg.deps.resolveCwd!("ses-1")).toBe(customDir);
+    expect(resolveCwd).toHaveBeenCalledWith("ses-1");
+    expect(ctx.session.get).not.toHaveBeenCalled();
+  });
 });

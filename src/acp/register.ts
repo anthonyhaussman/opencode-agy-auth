@@ -99,6 +99,7 @@ export async function registerAgyAcpProvider(
   let disposed = false;
   const installers = new Map<string, () => Promise<void>>();
   const sessionCwds = new Map<string, string>();
+  let cwdEpoch = 0;
 
   const setStatus = (next: AgyAcpStatus) => {
     if (disposed) return;
@@ -164,6 +165,7 @@ export async function registerAgyAcpProvider(
     }
     const auth = await resolveAuth(ctx);
     if (disposed) return;
+    lastIdentity = auth.identity;
     const fallback = (): AcpModelInfo[] => lastGood.get(auth.identity) ?? [];
     try {
       const authEnv = applyAgyAuthEnv(env, { authMethod: auth.method, ...(auth.apiKey === undefined ? {} : { apiKey: auth.apiKey }) });
@@ -191,11 +193,13 @@ export async function registerAgyAcpProvider(
       const cached = sessionCwds.get(sessionID);
       if (cached !== undefined) return cached;
       if (typeof ctx.session?.get !== "function") return undefined;
+      const epoch = cwdEpoch;
       try {
         const info = await ctx.session.get({ sessionID });
+        if (disposed || epoch !== cwdEpoch) return sessionCwds.get(sessionID);
         const dir = info?.location?.directory;
         if (typeof dir === "string" && dir.length > 0) {
-          if (!disposed) sessionCwds.set(sessionID, dir);
+          sessionCwds.set(sessionID, dir);
           return dir;
         }
       } catch {
@@ -260,8 +264,13 @@ export async function registerAgyAcpProvider(
         // Ignore individual disposer failures so remaining handles and child processes still clean up.
       }
     }
-    await deps.pool.disposeAll();
+    try {
+      await deps.pool.disposeAll();
+    } catch (error) {
+      log("warn", `agy-acp: pool dispose failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     sessionCwds.clear();
+    cwdEpoch++;
   };
 
   const handle: AgyAcpRegistration = {
@@ -351,8 +360,12 @@ export async function registerAgyAcpProvider(
                 const sessionID = ev.data?.sessionID;
                 if (typeof sessionID === "string" && sessionID.length > 0) {
                   sessionCwds.delete(sessionID);
-                  await deps.pool.release(sessionID);
-                  await deps.store.delete(sessionID).catch(() => {});
+                  cwdEpoch++;
+                  try {
+                    await deps.pool.release(sessionID);
+                  } finally {
+                    await deps.store.delete(sessionID).catch(() => {});
+                  }
                 }
               } else if (ev?.type === "session.moved") {
                 const sessionID = ev.data?.sessionID;
@@ -360,8 +373,12 @@ export async function registerAgyAcpProvider(
                   const dir = ev.data?.location?.directory;
                   if (typeof dir === "string" && dir.length > 0) sessionCwds.set(sessionID, dir);
                   else sessionCwds.delete(sessionID);
-                  await deps.pool.release(sessionID);
-                  await deps.store.delete(sessionID).catch(() => {});
+                  cwdEpoch++;
+                  try {
+                    await deps.pool.release(sessionID);
+                  } finally {
+                    await deps.store.delete(sessionID).catch(() => {});
+                  }
                 }
               } else if (ev?.type === "credential.switched" || ev?.type === "credential.updated") {
                 if (ev.data?.integrationID === AGY_ACP_PROVIDER_ID) {
@@ -369,7 +386,11 @@ export async function registerAgyAcpProvider(
                   void discover();
                 }
               } else if (ev?.type === "location.shutdown") {
-                void handle.dispose();
+                void handle
+                  .dispose()
+                  .catch((error) =>
+                    log("warn", `agy-acp: shutdown dispose failed: ${error instanceof Error ? error.message : String(error)}`),
+                  );
                 break;
               }
             } catch (error) {
