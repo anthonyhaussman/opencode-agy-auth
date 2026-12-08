@@ -207,7 +207,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(newParams.mcpServers).toEqual([]);
     const append: string = newParams._meta.antigravity.systemPrompt.append;
     expect(append.startsWith("You are OpenCode.\n\nBe terse.")).toBe(true);
-    expect(append).toContain("- read: Read a file");
+    expect(append).toContain("- read(path: string): Read a file");
     expect(h.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-personal" });
     expect(promptTexts(h)).toEqual([["hi"]]);
 
