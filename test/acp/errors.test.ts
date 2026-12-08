@@ -90,6 +90,12 @@ describe("classifyAgyError", () => {
     });
     expect(classifyAgyError(new Error("code=429")).code).toBe("rate_limited");
     expect(classifyAgyError(new JsonRpcError(-32603, "internal", { code: 429 })).code).toBe("rate_limited");
+    expect(classifyAgyError(new Error("5-hour usage limit reached"))).toEqual({
+      code: "rate_limited",
+      message: "5-hour usage limit reached",
+    });
+    expect(classifyAgyError(new Error("5-hour third-party usage limit reached")).code).toBe("rate_limited");
+    expect(classifyAgyError(new JsonRpcError(-32603, "Usage limit reached")).code).toBe("rate_limited");
   });
 
   it("keeps tos_disabled, auth_required, and crash ahead of rate_limited and ignores bare 429", () => {

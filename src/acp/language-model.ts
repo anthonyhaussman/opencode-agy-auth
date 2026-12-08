@@ -661,12 +661,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const limit = turn.mapper.rateLimit;
     if (limit !== undefined) {
       await this.markInterrupted(live);
-      out.error(
-        new AgyAcpError(
-          "rate_limited",
-          `agy reported ${limit} agy already retried; wait for the quota to reset or switch model.`,
-        ),
-      );
+      const detail = /[.!?]$/.test(limit) ? limit : `${limit}.`;
+      const hint = /usage limit reached/i.test(limit)
+        ? "Wait for the quota to reset or switch model."
+        : "agy already retried; wait for the quota to reset or switch model.";
+      out.error(new AgyAcpError("rate_limited", `agy reported ${detail} ${hint}`));
       return { kind: "ended" };
     }
     return { kind: "settled", result: turn.settled!.result! };
