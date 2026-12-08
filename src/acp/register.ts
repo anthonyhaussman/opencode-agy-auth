@@ -231,6 +231,10 @@ export async function registerAgyAcpProvider(
       if (models.length === 0) return;
       void setModels(++generation, models, lastIdentity);
     },
+    onContextLimit: (modelId, size) => {
+      if (disposed) return;
+      void registry.setContextLimit(modelId, size);
+    },
     onAuthStatus: (failure) => {
       if (failure !== undefined) setStatus({ status: "needs_auth", message: failure });
       else if (status.status === "needs_auth" && probe) setStatus(statusFromProbe(probe));

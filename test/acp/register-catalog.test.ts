@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AGY_ACP_PROVIDER_ID } from "../../src/acp/constants";
-import { ModelRegistry, registerCatalog } from "../../src/acp/register-catalog";
+import { applyModelRecord, DEFAULT_CONTEXT_LIMIT, ModelRegistry, registerCatalog } from "../../src/acp/register-catalog";
 
 const A = [{ modelId: "m1", name: "Model One" }, { modelId: "m2" }];
 
@@ -85,6 +85,160 @@ describe("ModelRegistry", () => {
     await reg.set(input);
     input.push({ modelId: "m3" });
     expect(reg.list()).toHaveLength(2);
+  });
+
+  it("setContextLimit ignores 0, negative, NaN, Infinity, non-numbers, and fractional < 1 values", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set(A);
+    reload.mockClear();
+
+    for (const invalid of [
+      0,
+      -1,
+      -100,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0.5,
+      "1000" as unknown as number,
+    ]) {
+      await expect(reg.setContextLimit("m1", invalid)).resolves.toBe(false);
+    }
+    expect(reload).not.toHaveBeenCalled();
+    expect(reg.list()).toEqual(A);
+  });
+
+  it("setContextLimit does not reload on first call with DEFAULT_CONTEXT_LIMIT or repeated identical values", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set(A);
+    reload.mockClear();
+
+    await expect(reg.setContextLimit("m1", DEFAULT_CONTEXT_LIMIT)).resolves.toBe(false);
+    expect(reg.list()[0]?.contextLimit).toBe(DEFAULT_CONTEXT_LIMIT);
+    await expect(reg.setContextLimit("m1", DEFAULT_CONTEXT_LIMIT)).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+
+    // Subsequent set() without contextLimit preserves the recorded default without reloading.
+    await expect(reg.set(A)).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("setContextLimit reloads once for a non-default size and persists across subsequent set() calls", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set([{ modelId: "claude-sonnet", name: "Claude" }]);
+    reload.mockClear();
+
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([{ modelId: "claude-sonnet", name: "Claude", contextLimit: 1_000_000 }]);
+
+    // Repeated identical value does not reload.
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Subsequent set() without contextLimit preserves the learned limit without reloading.
+    await expect(reg.set([{ modelId: "claude-sonnet", name: "Claude" }])).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([{ modelId: "claude-sonnet", name: "Claude", contextLimit: 1_000_000 }]);
+
+    // Truncates fractional positive numbers and reloads only if changed.
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000.9)).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Changing back to DEFAULT_CONTEXT_LIMIT reloads once.
+    await expect(reg.setContextLimit("claude-sonnet", DEFAULT_CONTEXT_LIMIT)).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(reg.list()).toEqual([{ modelId: "claude-sonnet", name: "Claude", contextLimit: DEFAULT_CONTEXT_LIMIT }]);
+  });
+
+  it("setContextLimit records limit for an unknown model and applies it when set() later introduces it", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(false);
+    await expect(reg.setContextLimit("m-unnamed", 500_000)).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+
+    await expect(reg.set([{ modelId: "claude-sonnet", name: "Claude" }, { modelId: "m-unnamed" }])).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([
+      { modelId: "claude-sonnet", name: "Claude", contextLimit: 1_000_000 },
+      { modelId: "m-unnamed", contextLimit: 500_000 },
+    ]);
+    expect("name" in reg.list()[1]!).toBe(false);
+  });
+
+  it("set() seeds contextLimits from valid incoming positive integer limits and reloads on limit changes", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+
+    await expect(
+      reg.set([
+        { modelId: "m1", name: "M1", contextLimit: 1_000_000 },
+        { modelId: "m2", contextLimit: 0 },
+        { modelId: "m3", contextLimit: 1.5 },
+      ]),
+    ).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([
+      { modelId: "m1", name: "M1", contextLimit: 1_000_000 },
+      { modelId: "m2" },
+      { modelId: "m3" },
+    ]);
+
+    // Updating only contextLimit via set() triggers reload.
+    await expect(
+      reg.set([
+        { modelId: "m1", name: "M1", contextLimit: 2_000_000 },
+        { modelId: "m2" },
+        { modelId: "m3" },
+      ]),
+    ).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(reg.list()[0]?.contextLimit).toBe(2_000_000);
+  });
+
+  it("setContextLimit logs reload failure cleanly without throwing", async () => {
+    const log = vi.fn();
+    const reload = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("reload boom"));
+    const reg = new ModelRegistry(reload, log);
+    await reg.set([{ modelId: "claude-sonnet", name: "Claude" }]);
+
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(true);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]?.[0]).toBe("warn");
+    expect(log.mock.calls[0]?.[1]).toContain("catalog reload");
+    expect(log.mock.calls[0]?.[1]).toContain("reload boom");
+  });
+});
+
+describe("applyModelRecord", () => {
+  it("sets capabilities.temperature to false and defaults limit.context to DEFAULT_CONTEXT_LIMIT", () => {
+    const record: any = {};
+    applyModelRecord(record, { modelId: "gemini-4-neon-high", name: "Gemini 4" });
+    expect(DEFAULT_CONTEXT_LIMIT).toBe(1_048_576);
+    expect(record.capabilities).toEqual({
+      tools: true,
+      temperature: false,
+      input: ["text", "image"],
+      output: ["text"],
+    });
+    expect(record.limit).toEqual({ context: DEFAULT_CONTEXT_LIMIT, output: 65_536 });
+  });
+
+  it("uses model.contextLimit when provided", () => {
+    const record: any = {};
+    applyModelRecord(record, { modelId: "claude-sonnet-4-6", name: "Claude", contextLimit: 1_000_000 });
+    expect(record.capabilities).toEqual({
+      tools: true,
+      temperature: false,
+      input: ["text", "image"],
+      output: ["text"],
+    });
+    expect(record.limit).toEqual({ context: 1_000_000, output: 65_536 });
   });
 });
 

@@ -626,6 +626,94 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(rec.providers.get(AGY_ACP_PROVIDER_ID).activation).toBe("auto");
     expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`, `${AGY_ACP_PROVIDER_ID}/m-low`]);
   });
+
+  it("advertises capabilities.temperature = false, syncs per-model context limit on onContextLimit, and ignores updates after dispose", async () => {
+    const { ctx, rec } = fakeCtx();
+    const listModels = vi.fn(async () => ({ models: MODELS, recognized: true }));
+    const reg = await register(ctx, { listModels });
+    await reg.modelsReady;
+    expect(rec.reload).toHaveBeenCalledTimes(1);
+
+    await rec.apply();
+    const mHigh = rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`);
+    const mLow = rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`);
+    expect(mHigh.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image"], output: ["text"] });
+    expect(mLow.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image"], output: ["text"] });
+    expect(mHigh.limit.context).toBe(1_048_576);
+    expect(mLow.limit.context).toBe(1_048_576);
+
+    reg.deps.onContextLimit!("m-low", 1_000_000);
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`).limit.context).toBe(1_000_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`).limit.context).toBe(1_048_576);
+
+    // Subsequent onModels without contextLimit preserves the learned limit without reloading.
+    reg.deps.onModels!(MODELS);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rec.reload).toHaveBeenCalledTimes(2);
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`).limit.context).toBe(1_000_000);
+
+    // Ignored after dispose().
+    await reg.dispose();
+    reg.deps.onContextLimit!("m-high", 500_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rec.reload).toHaveBeenCalledTimes(2);
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`).limit.context).toBe(1_048_576);
+  });
+
+  it("syncs context limit end-to-end when agy emits usage_update during a turn", async () => {
+    const agy = launcher([
+      INIT,
+      { expect: "authenticate", reply: {} },
+      {
+        expect: "session/new",
+        reply: {
+          sessionId: "s1",
+          models: {
+            availableModels: [{ modelId: "claude-sonnet-4-6", name: "Claude" }],
+            currentModelId: "claude-sonnet-4-6",
+          },
+        },
+      },
+      {
+        expect: "session/prompt",
+        notify: [
+          {
+            method: "session/update",
+            params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 300, size: 1_000_000 } },
+          },
+          {
+            method: "session/update",
+            params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+          },
+        ],
+        reply: END,
+      },
+    ]);
+    const { ctx, rec } = fakeCtx();
+    const listModels = vi.fn(async () => ({
+      models: [{ modelId: "claude-sonnet-4-6", name: "Claude" }],
+      recognized: true,
+    }));
+    const reg = await register(ctx, { probe: async () => ready(agy.path), env: agy.env, listModels });
+    await reg.modelsReady;
+    expect(rec.reload).toHaveBeenCalledTimes(1);
+
+    const model = await languageModel(rec, "claude-sonnet-4-6");
+    const parts = await collect((await model.doStream(turn())).stream);
+    expect(parts.some((p) => p.type === "error")).toBe(false);
+
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
+    await rec.apply();
+    const entry = rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-sonnet-4-6`);
+    expect(entry.capabilities.temperature).toBe(false);
+    expect(entry.limit.context).toBe(1_000_000);
+  });
 });
 
 describe("placeholder package", () => {
