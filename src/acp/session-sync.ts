@@ -217,7 +217,6 @@ const TOOL_CALL_INPUT_CAP = 2_000;
 
 type AssistantPart =
   | { kind: "text"; text: string }
-  | { kind: "reasoning"; text: string }
   | { kind: "tool-call"; prefix: string; input: string };
 
 type CheckpointEntry =
@@ -274,7 +273,6 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
       const parts: AssistantPart[] = [];
       for (const p of m.content as Part[]) {
         if (p.type === "text") parts.push({ kind: "text", text: p.text });
-        else if (p.type === "reasoning") parts.push({ kind: "reasoning", text: p.text });
         else if (p.type === "tool-call") {
           parts.push({
             kind: "tool-call",
@@ -283,7 +281,7 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
           });
         }
       }
-      entries.push({ kind: "assistant", parts });
+      if (parts.length > 0) entries.push({ kind: "assistant", parts });
     } else if (m.role === "tool") {
       for (const p of m.content as Part[]) {
         if (p.type !== "tool-result") continue;
@@ -391,19 +389,11 @@ export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: n
     }
   }
 
-  // Stage 3: drop reasoning from older assistant messages oldest-first.
-  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
-    const e = entries[i]!;
-    if (e.kind !== "assistant" || !e.parts.some((p) => p.kind === "reasoning")) continue;
-    e.parts = e.parts.filter((p) => p.kind !== "reasoning");
-    total = updateEntry(entries, rendered, i, total);
-  }
-
   if (total <= bodyBudget) {
     return `${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
   }
 
-  // Stage 4: evict oldest entries while preserving a small initial user prompt and newest entries.
+  // Stage 3: evict oldest entries while preserving a small initial user prompt and newest entries.
   const canPinFirst =
     entries.length > 1 && entries[0]!.kind === "user" && byteLen(rendered[0]!) <= Math.floor(bodyBudget / 4);
   const packed =
@@ -413,7 +403,7 @@ export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: n
     return `${CHECKPOINT_OPEN}${packed.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
   }
 
-  // Stage 5: hard UTF-8 byte clamp on the last entry when even it exceeds the budget.
+  // Stage 4: hard UTF-8 byte clamp on the last entry when even it exceeds the budget.
   const last = rendered[rendered.length - 1] ?? "";
   const fallback = rendered.length > 1 ? `${omissionMarker(rendered.length - 1)}${ENTRY_SEP}${last}` : last;
   return `${CHECKPOINT_OPEN}${truncateHeadTail(fallback, bodyBudget)}${CHECKPOINT_CLOSE}`;
@@ -495,8 +485,20 @@ export function decideSync(
   if (tail.length === 1 && tail[0]!.role === "user") {
     return { kind: "continue", blocks: userBlocks(tail[0]!), toolResults: [] };
   }
-  if (tail.every((m) => m.role === "tool")) {
-    return { kind: "continue", blocks: [], toolResults: toolResultsOf(tail) };
+  let toolEnd = 0;
+  while (toolEnd < tail.length && tail[toolEnd]!.role === "tool") toolEnd++;
+  if (toolEnd > 0) {
+    const rest = tail.slice(toolEnd);
+    if (rest.length === 0) {
+      return { kind: "continue", blocks: [], toolResults: toolResultsOf(tail) };
+    }
+    if (rest.every((m) => m.role === "user")) {
+      return {
+        kind: "continue",
+        blocks: rest.flatMap(userBlocks),
+        toolResults: toolResultsOf(tail.slice(0, toolEnd)),
+      };
+    }
   }
   return { kind: "catch-up", blocks: historyBlocks(tail, maxBytes) };
 }

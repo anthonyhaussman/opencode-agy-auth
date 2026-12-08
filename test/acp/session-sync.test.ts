@@ -110,9 +110,40 @@ describe("renderCheckpoint / renderToolIndex", () => {
     expect(out.endsWith("</conversation-checkpoint>")).toBe(true);
     expect(out).toContain("[user]");
     expect(out).toContain("[assistant]");
+    expect(out).toContain("hi");
+    expect(out).not.toContain("thinking");
     expect(out).toContain('[tool-call:grep id=c1] {"q":1}');
     expect(out).toContain("[tool:grep id=c1]");
     expect(out).toContain("found");
+  });
+
+  it("omits assistant reasoning parts and skips reasoning-only assistant messages", () => {
+    const out = renderCheckpoint([
+      user("hello"),
+      {
+        role: "assistant",
+        content: [{ type: "reasoning", text: "secret-only-thought" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "mixed-thought" },
+          { type: "text", text: "visible reply" },
+        ],
+      },
+    ]);
+    expect(out).not.toContain("secret-only-thought");
+    expect(out).not.toContain("mixed-thought");
+    expect(out).toContain("visible reply");
+    expect(out.match(/\[assistant\]/g)).toHaveLength(1);
+
+    const reasoningOnly = renderCheckpoint([
+      {
+        role: "assistant",
+        content: [{ type: "reasoning", text: "only-thinking" }],
+      },
+    ]);
+    expect(reasoningOnly).toBe("<conversation-checkpoint>\n\n</conversation-checkpoint>");
   });
 
   it("renders user files and system messages", () => {
@@ -302,10 +333,70 @@ describe("decideSync", () => {
     expect(d.blocks[1]).toEqual({ type: "text", text: "c" });
   });
 
-  it("user plus tool mix yields catch-up", () => {
+  it("continue with tool results followed by user steering messages", () => {
     const hist = [user("a")];
-    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", { type: "text", value: "r" }), user("q")], "fp");
-    expect(d.kind).toBe("catch-up");
+    const single = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c1", "n", { type: "text", value: "r1" }), user("steer")],
+      "fp",
+    );
+    expect(single).toEqual({
+      kind: "continue",
+      toolResults: [{ toolCallId: "c1", outcome: { text: "r1", isError: false } }],
+      blocks: [{ type: "text", text: "steer" }],
+    });
+
+    const multi = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        toolMsg("c1", "n1", { type: "text", value: "r1" }),
+        toolMsg("c2", "n2", { type: "error-text", value: "bad" }),
+        user("steer 1"),
+        user("steer 2"),
+      ],
+      "fp",
+    );
+    expect(multi).toEqual({
+      kind: "continue",
+      toolResults: [
+        { toolCallId: "c1", outcome: { text: "r1", isError: false } },
+        { toolCallId: "c2", outcome: { text: "bad", isError: true } },
+      ],
+      blocks: [
+        { type: "text", text: "steer 1" },
+        { type: "text", text: "steer 2" },
+      ],
+    });
+  });
+
+  it("non-steering user and tool mixes still yield catch-up", () => {
+    const hist = [user("a")];
+    const userThenTool = decideSync(
+      rec(hist),
+      [...hist, user("q"), toolMsg("c", "n", { type: "text", value: "r" })],
+      "fp",
+    );
+    expect(userThenTool.kind).toBe("catch-up");
+
+    const toolAsstUser = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c", "n", { type: "text", value: "r" }), asst("mid"), user("q")],
+      "fp",
+    );
+    expect(toolAsstUser.kind).toBe("catch-up");
+
+    const toolUserTool = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        toolMsg("c1", "n", { type: "text", value: "r1" }),
+        user("q"),
+        toolMsg("c2", "n", { type: "text", value: "r2" }),
+      ],
+      "fp",
+    );
+    expect(toolUserTool.kind).toBe("catch-up");
   });
 
   it("catch-up ending in non-user keeps single checkpoint block", () => {
@@ -462,7 +553,7 @@ describe("checkpoint byte budgeting", () => {
     expect(out).toContain('[tool-call:write id=tc2] {"content":"small"}');
   });
 
-  it("drops reasoning from older assistant messages before evicting turns", () => {
+  it("omits reasoning from all assistant messages while preserving text and tool calls under budgeting", () => {
     const msgs: LanguageModelV3Message[] = [
       user("q"),
       {
@@ -470,6 +561,7 @@ describe("checkpoint byte budgeting", () => {
         content: [
           { type: "reasoning", text: `OLD-THINK-${"r".repeat(2_500)}` },
           { type: "text", text: "OLD-ANSWER" },
+          { type: "tool-call", toolCallId: "tc1", toolName: "read", input: { path: "a.ts" } },
         ],
       },
       {
@@ -483,8 +575,9 @@ describe("checkpoint byte budgeting", () => {
     const out = renderCheckpoint(msgs, 1_000);
     expect(bytesOf(out)).toBeLessThanOrEqual(1_000);
     expect(out).not.toContain("OLD-THINK");
+    expect(out).not.toContain("NEW-THINK");
     expect(out).toContain("OLD-ANSWER");
-    expect(out).toContain("NEW-THINK");
+    expect(out).toContain('[tool-call:read id=tc1] {"path":"a.ts"}');
     expect(out).toContain("NEW-ANSWER");
   });
 

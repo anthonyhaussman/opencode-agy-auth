@@ -140,7 +140,9 @@ export class LiveSession implements PoolEntry {
   record?: SessionRecord;
   /** True while the current agy session was resumed from the store (it already holds the history). */
   resumed = false;
+  turnSeq = 0;
   readonly callOrder: string[] = [];
+  private deferredBlocks: AcpContentBlock[] = [];
   private readonly toolCalls = new Map<string, AcpToolCall>();
   private readonly deadListeners: Array<() => void> = [];
 
@@ -219,10 +221,21 @@ export class LiveSession implements PoolEntry {
     else this.deadListeners.push(listener);
   }
 
+  /** Queues steering blocks to send once the active turn finishes. */
+  deferBlocks(blocks: AcpContentBlock[]): void {
+    if (blocks.length > 0) this.deferredBlocks.push(...blocks);
+  }
+
+  /** Returns and clears any deferred steering blocks. */
+  takeDeferredBlocks(): AcpContentBlock[] {
+    return this.deferredBlocks.splice(0);
+  }
+
   /** Opens a new agy session (closing the current one, if any). */
   async openSession(): Promise<AcpModelInfo[]> {
     this.toolCalls.clear();
     this.callOrder.length = 0;
+    this.deferredBlocks.length = 0;
     this.pending.rejectAll(CANCELLED_TEXT);
     this.pending.takeLateResults();
     const prev = this.agySessionId;
@@ -355,6 +368,7 @@ export class LiveSession implements PoolEntry {
   }
 
   async dispose(): Promise<void> {
+    this.deferredBlocks.length = 0;
     this.turn?.detachAbort?.();
     this.pending.rejectAll(CANCELLED_TEXT);
     await this.proc.dispose();
