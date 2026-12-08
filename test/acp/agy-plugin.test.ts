@@ -90,34 +90,49 @@ afterEach(() => {
 });
 
 describe("template", () => {
+  function parseFrontmatter(md: string) {
+    const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(md);
+    expect(match).not.toBeNull();
+    const front: Record<string, unknown> = {};
+    for (const line of match![1]!.split("\n")) {
+      const [k, ...rest] = line.split(":");
+      const v = rest.join(":").trim();
+      if (v === "true") front[k!] = true;
+      else if (v === "false") front[k!] = false;
+      else if (v.startsWith("[")) front[k!] = v.slice(1, -1).split(",").map((s) => s.trim()).filter(Boolean);
+      else front[k!] = v;
+    }
+    return { front, body: match![2]! };
+  }
+
   it("template_matches_contract", () => {
     const dir = agyPluginTemplateDir();
     const plugin = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
     expect(plugin.name).toBe("opencode-bridge");
-    expect(AGY_PLUGIN_VERSION).toBe("1.0.2");
+    expect(AGY_PLUGIN_VERSION).toBe("1.1.0");
     expect(plugin.version).toBe(AGY_PLUGIN_VERSION);
 
-    const md = fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8");
-    const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(md);
-    expect(match).not.toBeNull();
-    const front: Record<string, unknown> = {};
-    for (const line of match![1].split("\n")) {
-      const [k, ...rest] = line.split(":");
-      const v = rest.join(":").trim();
-      if (v === "true") front[k] = true;
-      else if (v === "false") front[k] = false;
-      else if (v.startsWith("[")) front[k] = v.slice(1, -1).split(",").map((s) => s.trim());
-      else front[k] = v;
-    }
-    expect(front).toMatchObject({
+    const primary = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8"));
+    expect(primary.front).toMatchObject({
       name: "opencode",
       mainAgent: true,
       subagent: false,
       enable_mcp_tools: true,
       tools: ["read_file"],
     });
-    expect(match![2]).toContain("call_mcp_tool");
-    expect(match![2]).toContain("opencode-bridge_bridge");
+    expect(primary.body).toContain("call_mcp_tool");
+    expect(primary.body).toContain("opencode-bridge_bridge");
+
+    const side = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode-side.md"), "utf8"));
+    expect(side.front).toMatchObject({
+      name: "opencode-side",
+      mainAgent: true,
+      subagent: false,
+      enable_mcp_tools: false,
+      tools: [],
+    });
+    expect(side.body).toMatch(/text only/i);
+    expect(side.body).toMatch(/never call tools/i);
 
     const mcp = JSON.parse(fs.readFileSync(path.join(dir, "mcp_config.json"), "utf8"));
     expect(Object.keys(mcp.mcpServers)).toEqual(["bridge"]);
@@ -145,6 +160,7 @@ describe("materializeAgyPlugin", () => {
     expect(path.isAbsolute(proxy)).toBe(true);
     expect(proxy.endsWith("bridge-proxy.mjs")).toBe(true);
     expect(fs.existsSync(proxy)).toBe(true);
+    expect(fs.existsSync(path.join(dir, "agents", "opencode-side.md"))).toBe(true);
     expect(raw).not.toContain("__NODE_PATH__");
     expect(raw).not.toContain("__PROXY_PATH__");
     // idempotent

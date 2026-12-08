@@ -170,11 +170,13 @@ export function applyAgyAuthEnv(
 
 export function buildAgyEnv(
   base: NodeJS.ProcessEnv,
-  o: { bridgeUrl: string; bridgeToken: string; authMethod: AgyAuthMethod; apiKey?: string },
+  o: { bridgeUrl?: string; bridgeToken?: string; authMethod: AgyAuthMethod; apiKey?: string },
 ): NodeJS.ProcessEnv {
   const env = applyAgyAuthEnv(base, o);
-  env[BRIDGE_URL_ENV] = o.bridgeUrl;
-  env[BRIDGE_TOKEN_ENV] = o.bridgeToken;
+  if (o.bridgeUrl !== undefined) env[BRIDGE_URL_ENV] = o.bridgeUrl;
+  else delete env[BRIDGE_URL_ENV];
+  if (o.bridgeToken !== undefined) env[BRIDGE_TOKEN_ENV] = o.bridgeToken;
+  else delete env[BRIDGE_TOKEN_ENV];
   return env;
 }
 

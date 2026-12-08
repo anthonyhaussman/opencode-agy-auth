@@ -8,7 +8,7 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER } from "./constants";
+import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "./constants";
 import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
@@ -280,7 +280,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (o.abortSignal?.aborted) {
         out.error(o.abortSignal.reason);
       } else if (ctx.key === undefined) {
-        await this.runThrowaway(o, ctx, out);
+        await this.runSideCall(o, ctx, out);
       } else {
         await this.runSession(o, ctx, ctx.key, out);
       }
@@ -308,7 +308,6 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const auth = await deps.auth();
     const cwd = await this.resolveSessionCwd(key);
     const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, cwd);
-    if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
@@ -381,54 +380,119 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
   }
 
-  private async runThrowaway(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
-    const auth = await this.deps.auth();
+  private async runSideCall(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
+    const release = await lockSession(this.deps.pool, SIDE_POOL_KEY, o.abortSignal);
+    if (!release) {
+      out.error(o.abortSignal!.reason);
+      return;
+    }
+    try {
+      await this.runSideCallLocked(o, ctx, out);
+    } finally {
+      release();
+    }
+  }
+
+  private async runSideCallLocked(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
+    const { deps } = this;
+    const auth = await deps.auth();
     if (o.abortSignal?.aborted) {
       out.error(o.abortSignal.reason);
       return;
     }
-    // Advertise a full tool list: agy rewrites one shared schema cache per bridge on
-    // every tools/list, so an empty list here would wipe the main session's schemas.
-    const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
+    const sideFingerprint = fingerprintOf("", [], auth, deps.cwd);
     const sideCallSystem = [
       ctx.kind === "compaction" ? COMPACTION_SYSTEM_TEXT : ctx.system,
       SIDE_CALL_SYSTEM_TEXT,
     ]
       .filter(Boolean)
       .join("\n\n");
+    const session = this.sessionParams({ ...ctx, system: sideCallSystem }, []);
     const blocks = decideSync(undefined, o.prompt, "").blocks;
     // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
-    for (let attempt = 0; ; attempt++) {
+    let respawned = false;
+    for (let attempt = 0; attempt <= 1; ) {
+      if (deps.pool.get(SIDE_POOL_KEY)?.dead) await deps.pool.release(SIDE_POOL_KEY);
       if (o.abortSignal?.aborted) {
         out.error(o.abortSignal.reason);
         return;
       }
-      const createPromise = LiveSession.create(this.deps, {
-        key: undefined,
-        fingerprint: "",
-        tools,
-        sideCall: true,
-        session: this.sessionParams({ ...ctx, system: sideCallSystem }, []),
-        auth,
-      });
-      const acquired = await waitBounded(createPromise, o.abortSignal);
+      const reusing = deps.pool.get(SIDE_POOL_KEY)?.config.fingerprint === sideFingerprint;
+      let created = false;
+      const acquired = await waitBounded(
+        deps.pool.acquire(SIDE_POOL_KEY, sideFingerprint, () => {
+          created = true;
+          return LiveSession.create(deps, {
+            key: undefined,
+            fingerprint: sideFingerprint,
+            tools: [],
+            sideCall: true,
+            session,
+            auth,
+          });
+        }),
+        o.abortSignal,
+      );
       if (acquired.kind !== "done") {
-        void createPromise.then((live) => live.dispose()).catch(() => {});
+        if (!reusing) void deps.pool.release(SIDE_POOL_KEY).catch(() => {});
         out.error(o.abortSignal!.reason);
         return;
       }
       const live = acquired.value;
+      if (!created) {
+        live.config.session = session;
+        const opening = live.openSession();
+        let opened;
+        try {
+          opened = await waitBounded(opening, o.abortSignal);
+        } catch (error) {
+          if (live.dead && !respawned) {
+            respawned = true;
+            if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+            else await live.dispose();
+            continue;
+          }
+          throw error;
+        }
+        if (opened.kind !== "done") {
+          void opening.catch(() => {});
+          void deps.pool.release(SIDE_POOL_KEY).catch(() => {});
+          out.error(o.abortSignal!.reason);
+          return;
+        }
+      }
       const idPrefix = attempt > 0 ? `r${attempt}-` : "";
       let outcome: StepResult;
       try {
         outcome = await this.step(o, live, blocks, out, attempt === 0, idPrefix);
       } finally {
-        live.turn?.detachAbort?.();
-        await live.proc.closeSession(live.agySessionId!);
-        await live.dispose();
+        const turn = live.turn;
+        if (turn) {
+          turn.detachAbort?.();
+          if (!turn.settled) {
+            if (turn.aborted === undefined) live.cancelTurn();
+            const settled = await waitBounded(
+              turn.done,
+              undefined,
+              deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS,
+            );
+            if (settled.kind === "timeout") {
+              deps.log("warn", "agy-acp: cancelled side call did not settle in time; restarting agy");
+              if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+              else await live.dispose();
+            }
+          }
+          live.turn = undefined;
+        }
+        if (live.dead) {
+          if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+        } else if (live.agySessionId) {
+          await live.closeSession();
+        }
       }
       if (outcome !== "empty") return;
-      this.deps.log("warn", `agy-acp: agy answered the ${ctx.kind ?? "side"} call with thinking only; retrying once`);
+      attempt++;
+      deps.log("warn", `agy-acp: agy answered the ${ctx.kind ?? "side"} call with thinking only; retrying once`);
     }
   }
 

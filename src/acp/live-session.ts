@@ -1,5 +1,5 @@
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { BRIDGE_CONNECT_TIMEOUT_MS, CANCELLED_TEXT, MCP_SOFT_TIMEOUT_MS } from "./constants";
+import { AGY_SIDE_SPAWN_ARGS, BRIDGE_CONNECT_TIMEOUT_MS, CANCELLED_TEXT, MCP_SOFT_TIMEOUT_MS } from "./constants";
 import { AgyAcpError, BRIDGE_NOT_CONNECTED_TEXT, classifyAgyError } from "./errors";
 import { McpBridge, PendingTools, type BridgeToolDef } from "./mcp-bridge";
 import { decidePermission } from "./permission";
@@ -53,11 +53,6 @@ export interface AgyAcpDeps {
   cancelSettleTimeoutMs?: number;
   /** agy idle-kill delay (tests); defaults to IDLE_TIMEOUT_MS. */
   idleTimeoutMs?: number;
-  /**
-   * Last non-empty tool list of a primary call. Side calls advertise it so their
-   * agy process does not rewrite agy's shared bridge schema cache with fewer tools.
-   */
-  lastTools?: BridgeToolDef[];
 }
 
 export type TurnEvent =
@@ -113,7 +108,7 @@ export interface LiveSessionConfig {
   key: string | undefined;
   fingerprint: string;
   tools: BridgeToolDef[];
-  /** Side call: list the tools for agy's schema cache but refuse every call; no bridge wait. */
+  /** Side call: runs the tool-free opencode-side agent without an MCP bridge and rejects all permissions. */
   sideCall?: boolean;
   session: NewSessionParams;
   auth: AgyAuth;
@@ -150,7 +145,7 @@ export class LiveSession implements PoolEntry {
 
   private constructor(
     readonly proc: AgyAcpProcess,
-    readonly bridge: McpBridge,
+    readonly bridge: McpBridge | undefined,
     readonly pending: PendingTools,
     readonly config: LiveSessionConfig,
     private readonly log: AgyAcpDeps["log"],
@@ -160,7 +155,7 @@ export class LiveSession implements PoolEntry {
     void proc.exited.then(() => {
       this.dead = true;
       this.pending.rejectAll(CANCELLED_TEXT);
-      void this.bridge.close();
+      void this.bridge?.close();
       for (const listener of this.deadListeners.splice(0)) listener();
     });
     proc.onPermissionRequest((req) => this.onPermission(req));
@@ -179,20 +174,21 @@ export class LiveSession implements PoolEntry {
       softTimeoutMs: deps.softTimeoutMs ?? MCP_SOFT_TIMEOUT_MS,
       onClaim: (id) => live?.markClaimed(id),
     });
-    const bridge = await McpBridge.start({
-      tools: config.tools,
-      pending,
-      log: (m) => deps.log("warn", m),
-      callable: !config.sideCall,
-    });
+    const bridge = config.sideCall
+      ? undefined
+      : await McpBridge.start({
+          tools: config.tools,
+          pending,
+          log: (m) => deps.log("warn", m),
+        });
     let proc: AgyAcpProcess | undefined;
     try {
       proc = await AgyAcpProcess.start({
         binaryPath: deps.agyPath,
+        ...(config.sideCall ? { args: AGY_SIDE_SPAWN_ARGS } : {}),
         cwd: config.session.cwd,
         env: buildAgyEnv(deps.env, {
-          bridgeUrl: bridge.url,
-          bridgeToken: bridge.token,
+          ...(bridge ? { bridgeUrl: bridge.url, bridgeToken: bridge.token } : {}),
           authMethod: config.auth.method,
           apiKey: config.auth.apiKey,
         }),
@@ -203,7 +199,7 @@ export class LiveSession implements PoolEntry {
       const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
-      if (config.tools.length > 0 && !config.sideCall) {
+      if (config.tools.length > 0 && bridge) {
         const connected = await bridge.waitForClient(deps.bridgeConnectTimeoutMs ?? BRIDGE_CONNECT_TIMEOUT_MS);
         if (!connected) throw new AgyAcpError("bridge_unreachable", BRIDGE_NOT_CONNECTED_TEXT);
       }
@@ -212,7 +208,7 @@ export class LiveSession implements PoolEntry {
       const classified = classifyAgyError(error);
       if (classified.code === "auth_required") deps.onAuthStatus?.(classified.message);
       await proc?.dispose();
-      await bridge.close();
+      await bridge?.close();
       throw error;
     }
   }
@@ -233,8 +229,8 @@ export class LiveSession implements PoolEntry {
     return this.deferredBlocks.splice(0);
   }
 
-  /** Opens a new agy session (closing the current one, if any). */
-  async openSession(): Promise<AcpModelInfo[]> {
+  /** Closes the current agy session (if any) and clears per-session state, keeping the agy process warm. */
+  async closeSession(): Promise<void> {
     this.toolCalls.clear();
     this.callOrder.length = 0;
     this.deferredBlocks.length = 0;
@@ -246,6 +242,11 @@ export class LiveSession implements PoolEntry {
     this.record = undefined;
     this.resumed = false;
     if (prev) await this.proc.closeSession(prev);
+  }
+
+  /** Opens a new agy session (closing the current one, if any). */
+  async openSession(): Promise<AcpModelInfo[]> {
+    await this.closeSession();
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
     this.currentModelId = res.currentModelId ?? this.config.session.modelId;
@@ -295,10 +296,15 @@ export class LiveSession implements PoolEntry {
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {
     const id = req.toolCall?.toolCallId;
     const toolCall = { ...this.toolCalls.get(id), ...definedOnly(req.toolCall) } as AcpToolCall;
+    if (this.config.sideCall) {
+      this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id}) in side call`);
+      const reject = req.options?.find((o) => o.kind === "reject_once");
+      if (reject) return { outcome: { outcome: "selected", optionId: reject.optionId } };
+      return { outcome: { outcome: "cancelled" } };
+    }
     const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed && classifyToolCall(toolCall).kind === "bridge" && !this.config.sideCall) {
+    if (allowed && classifyToolCall(toolCall).kind === "bridge") {
       // Bridge calls wait on OpenCode; allowed built-ins (read_file) run inside agy.
-      // Side-call bridges refuse calls themselves, so nothing waits on OpenCode.
       this.turn?.parked.add(id);
       this.turn?.signal.fire();
     } else if (!allowed) {
@@ -329,7 +335,7 @@ export class LiveSession implements PoolEntry {
       }
       const ev = turn.mapper.map(u);
       if (ev.bridgeCall && this.config.sideCall) {
-        // Refused by the side-call bridge: never surface it to OpenCode as a tool call.
+        // Side calls have no bridge: never surface a bridge tool call to OpenCode.
         ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
         ev.bridgeCall = undefined;
       }
@@ -374,6 +380,6 @@ export class LiveSession implements PoolEntry {
     this.turn?.detachAbort?.();
     this.pending.rejectAll(CANCELLED_TEXT);
     await this.proc.dispose();
-    await this.bridge.close();
+    await this.bridge?.close();
   }
 }

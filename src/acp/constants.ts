@@ -27,6 +27,7 @@ export const MAX_PROMPT_BYTES = 160_000;
 
 export const AGY_PLUGIN_NAME = "opencode-bridge";
 export const AGY_AGENT_NAME = "opencode";
+export const AGY_SIDE_AGENT_NAME = "opencode-side";
 export const BRIDGE_SERVER_KEY = "bridge";
 export const BRIDGE_SERVER_NAME = "opencode-bridge_bridge";
 export const BRIDGE_TOOL_NAME = "call_mcp_tool";
@@ -39,6 +40,8 @@ export const ALLOWED_BUILTINS: ReadonlySet<string> = new Set([
 ]);
 
 export const AGY_SPAWN_ARGS: readonly string[] = ["acp", "--agent", "opencode"];
+export const AGY_SIDE_SPAWN_ARGS: readonly string[] = ["acp", "--agent", AGY_SIDE_AGENT_NAME];
+export const SIDE_POOL_KEY = "\0side";
 
 export const BRIDGE_URL_ENV = "AGY_ACP_BRIDGE_URL";
 export const BRIDGE_TOKEN_ENV = "AGY_ACP_BRIDGE_TOKEN";
