@@ -50,6 +50,7 @@ export type AcpSessionUpdate =
 export interface AcpModelInfo {
   modelId: string;
   name?: string;
+  contextLimit?: number;
 }
 
 export interface AcpInitializeResult {

@@ -1704,6 +1704,142 @@ describe("AgyAcpLanguageModel", () => {
     });
     expect(promptTexts(h)[1]![0]).toBe('<tool-result id="t1">\nlate A\n</tool-result>');
   });
+
+  it("invokes onContextLimit from usage_update during session/prompt and ignores invalid sizes", async () => {
+    const onContextLimit = vi.fn();
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          notify: [
+            {
+              method: "session/update",
+              params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 100, size: 0 } },
+            },
+            {
+              method: "session/update",
+              params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 120, size: -5 } },
+            },
+            {
+              method: "session/update",
+              params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 4321, size: 1_048_576 } },
+            },
+            chunk("ok"),
+          ],
+          reply: END,
+        },
+      ],
+      { deps: { onContextLimit } },
+    );
+
+    const parts = await run(h, opts([user("hi")]));
+    expect(errorsOf(parts)).toEqual([]);
+    expect(onContextLimit).toHaveBeenCalledTimes(1);
+    expect(onContextLimit).toHaveBeenCalledWith("m1", 1_048_576);
+  });
+
+  it("invokes onContextLimit with the new modelId when usage_update arrives during session/set_model", async () => {
+    const onContextLimit = vi.fn();
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        PROMPT_OK,
+        {
+          expect: "session/set_model",
+          notify: [
+            {
+              method: "session/update",
+              params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 500, size: 1_000_000 } },
+            },
+          ],
+          reply: {},
+        },
+        PROMPT_OK,
+      ],
+      { deps: { onContextLimit } },
+    );
+
+    const first = await run(h, opts([user("first")]));
+    expect(errorsOf(first)).toEqual([]);
+    expect(onContextLimit).not.toHaveBeenCalled();
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("second")]),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toEqual([]);
+    expect(onContextLimit).toHaveBeenCalledTimes(1);
+    expect(onContextLimit).toHaveBeenCalledWith("claude-sonnet-4-6", 1_000_000);
+  });
+
+  it("does not invoke onContextLimit when session/set_model rejects after emitting usage_update", async () => {
+    const onContextLimit = vi.fn();
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        PROMPT_OK,
+        {
+          expect: "session/set_model",
+          notify: [
+            {
+              method: "session/update",
+              params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 500, size: 1_000_000 } },
+            },
+          ],
+          error: { code: -32603, message: "unsupported model" },
+        },
+        {
+          expect: "session/prompt",
+          notify: [
+            {
+              method: "session/update",
+              params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 600, size: 1_048_576 } },
+            },
+            chunk("still m1"),
+          ],
+          reply: END,
+        },
+      ],
+      { deps: { onContextLimit } },
+    );
+
+    const first = await run(h, opts([user("first")]));
+    expect(errorsOf(first)).toEqual([]);
+
+    const switchedModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
+    const second = await collect(
+      (
+        await switchedModel.doStream(
+          opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("second")]),
+        )
+      ).stream,
+    );
+    expect(errorsOf(second)).toHaveLength(1);
+    expect(errorsOf(second)[0].error.message).toContain("unsupported model");
+    expect(onContextLimit).not.toHaveBeenCalled();
+    expect(h.deps.pool.get("ses-1")?.currentModelId).toBe("m1");
+    expect(h.deps.pool.get("ses-1")?.config.session.modelId).toBe("m1");
+
+    // Verify temporary listener was unsubscribed and currentModelId remained "m1".
+    const third = await run(
+      h,
+      opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("third")]),
+    );
+    expect(errorsOf(third)).toEqual([]);
+    expect(onContextLimit).toHaveBeenCalledTimes(1);
+    expect(onContextLimit).toHaveBeenCalledWith("m1", 1_048_576);
+  });
 });
 
 describe("AgyAcpLanguageModel turn lifecycle", () => {

@@ -10,6 +10,7 @@ import {
   type AcpModelInfo,
   type AcpPermissionRequest,
   type AcpPermissionResponse,
+  type AcpSessionUpdate,
   type AcpToolCall,
   type AgyAuthMethod,
   type AgyProcessPool,
@@ -39,6 +40,8 @@ export interface AgyAcpDeps {
   auth: () => Promise<AgyAuth>;
   ensurePlugin: () => Promise<void>;
   onModels?: (models: AcpModelInfo[]) => void;
+  /** Reports the context window size agy advertised in `usage_update.size` for a model. */
+  onContextLimit?: (modelId: string, size: number) => void;
   /**
    * Reports the auth outcome of starting agy: `undefined` after a successful
    * `authenticate` + `session/new`, else the auth-required message.
@@ -122,6 +125,12 @@ function definedOnly<T extends object>(o: T | undefined): Partial<T> {
   return out;
 }
 
+function validContextLimit(u: AcpSessionUpdate): number | undefined {
+  return u.sessionUpdate === "usage_update" && typeof u.size === "number" && Number.isFinite(u.size) && u.size > 0
+    ? u.size
+    : undefined;
+}
+
 /** agy process + MCP bridge + agy session for one OpenCode session. */
 export class LiveSession implements PoolEntry {
   agySessionId?: string;
@@ -141,6 +150,7 @@ export class LiveSession implements PoolEntry {
     readonly pending: PendingTools,
     readonly config: LiveSessionConfig,
     private readonly log: AgyAcpDeps["log"],
+    private readonly onContextLimit?: (modelId: string, size: number) => void,
   ) {
     // Any exit (idle kill, crash, dispose) frees the bridge and fails pending calls.
     void proc.exited.then(() => {
@@ -185,7 +195,7 @@ export class LiveSession implements PoolEntry {
         authMethod: config.auth.method,
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
       });
-      live = new LiveSession(proc, bridge, pending, config, deps.log);
+      live = new LiveSession(proc, bridge, pending, config, deps.log, deps.onContextLimit);
       const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
@@ -248,10 +258,23 @@ export class LiveSession implements PoolEntry {
 
   /** Switches the active model on the live agy session in place when needed. */
   async ensureModel(modelId: string): Promise<void> {
+    if (!this.agySessionId || this.currentModelId === modelId) {
+      this.config.session.modelId = modelId;
+      return;
+    }
+    let observedSize: number | undefined;
+    const unsubscribe = this.proc.onUpdate(this.agySessionId, (u) => {
+      const size = validContextLimit(u);
+      if (size !== undefined) observedSize = size;
+    });
+    try {
+      await this.proc.setModel(this.agySessionId, modelId);
+    } finally {
+      unsubscribe();
+    }
     this.config.session.modelId = modelId;
-    if (!this.agySessionId || this.currentModelId === modelId) return;
-    await this.proc.setModel(this.agySessionId, modelId);
     this.currentModelId = modelId;
+    if (observedSize !== undefined) this.onContextLimit?.(modelId, observedSize);
   }
 
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {
@@ -284,6 +307,11 @@ export class LiveSession implements PoolEntry {
         this.toolCalls.set(u.toolCallId, merged);
       }
       if (u.sessionUpdate === "usage_update" && typeof u.used === "number") turn.contextUsed = u.used;
+      const contextSize = validContextLimit(u);
+      if (contextSize !== undefined) {
+        const modelId = this.currentModelId ?? this.config.session.modelId;
+        if (modelId) this.onContextLimit?.(modelId, contextSize);
+      }
       const ev = turn.mapper.map(u);
       if (ev.bridgeCall && this.config.sideCall) {
         // Refused by the side-call bridge: never surface it to OpenCode as a tool call.
