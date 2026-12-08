@@ -65,6 +65,7 @@ describe("JsonRpcConnection", () => {
     const { conn, written, send, tick } = setup();
     const p = conn.request("m", {}, { timeoutMs: 10 });
     await expect(p).rejects.toThrow(/timed out/);
+    expect(conn.isClosed).toBe(false);
     send({ jsonrpc: "2.0", id: written[0].id, result: 1 });
     await tick();
     expect(written).toHaveLength(1);
@@ -136,9 +137,11 @@ describe("JsonRpcConnection", () => {
 
   it("close(err) rejects in-flight requests; later requests reject; notify is no-op", async () => {
     const { conn, written, tick } = setup();
+    expect(conn.isClosed).toBe(false);
     const p = conn.request("m", {});
     await tick();
     conn.close(new Error("x"));
+    expect(conn.isClosed).toBe(true);
     await expect(p).rejects.toThrow("x");
     await expect(conn.closed).resolves.toBeInstanceOf(Error);
     await expect(conn.request("m", {})).rejects.toThrow();
@@ -148,13 +151,23 @@ describe("JsonRpcConnection", () => {
     expect(written).toHaveLength(n);
   });
 
-  it("input end resolves closed and rejects pending", async () => {
+  it("input end and output error mark isClosed and reject pending requests", async () => {
     const { conn, input, tick } = setup();
     const p = conn.request("m", {});
     await tick();
     input.end();
     await expect(conn.closed).resolves.toBeUndefined();
+    expect(conn.isClosed).toBe(true);
     await expect(p).rejects.toThrow();
+
+    const s2 = setup();
+    const p2 = s2.conn.request("m", {});
+    await s2.tick();
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    s2.output.emit("error", epipe);
+    expect(s2.conn.isClosed).toBe(true);
+    await expect(p2).rejects.toThrow("write EPIPE");
+    await expect(s2.conn.closed).resolves.toBe(epipe);
   });
 
   it("notify writes a notification", async () => {

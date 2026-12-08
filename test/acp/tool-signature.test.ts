@@ -94,4 +94,29 @@ describe("toolSignature", () => {
     expect(sig.startsWith("big(argument_0?: object")).toBe(true);
     expect(sig.endsWith("...)")).toBe(true);
   });
+
+  it("caps deep array and union nesting, falls back past empty anyOf, and filters invalid type arrays", () => {
+    const sig = toolSignature({
+      name: "edge",
+      inputSchema: {
+        type: "object",
+        properties: {
+          deepArr: {
+            type: "array",
+            items: { type: "array", items: { type: "array", items: { type: "array", items: { type: "string" } } } },
+          },
+          deepUnion: {
+            anyOf: [{ anyOf: [{ anyOf: [{ anyOf: [{ type: "string" }, { type: "number" }] }] }] }],
+          },
+          fallback: { anyOf: [], oneOf: [{ type: "string" }, { type: "number" }] },
+          invalidTypes: { type: ["", "bogus", 123] },
+          mixedTypes: { type: ["string", "bogus", "null"] },
+        },
+        required: ["deepArr", "deepUnion", "fallback", "invalidTypes", "mixedTypes"],
+      },
+    });
+    expect(sig).toBe(
+      "edge(deepArr: [[[[any]]]], deepUnion: any, fallback: string|number, invalidTypes: any, mixedTypes: string|null)",
+    );
+  });
 });

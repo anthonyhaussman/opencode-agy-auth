@@ -315,6 +315,10 @@ export class AgyAcpProcess {
     return proc;
   }
 
+  get connectionClosed(): boolean {
+    return this.conn.isClosed;
+  }
+
   touch(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.hasExited || this.disposePromise) return;

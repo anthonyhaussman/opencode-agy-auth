@@ -28,7 +28,7 @@ export class JsonRpcConnection {
   readonly closed: Promise<Error | undefined>;
 
   private nextId = 1;
-  private isClosed = false;
+  private closedState = false;
   private buffer = "";
   private readonly pending = new Map<number, Pending>();
   private readonly notificationHandlers = new Map<string, Set<(params: any) => void>>();
@@ -51,8 +51,12 @@ export class JsonRpcConnection {
     output.on("error", (err: Error) => this.close(err));
   }
 
+  get isClosed(): boolean {
+    return this.closedState;
+  }
+
   request<T>(method: string, params: unknown, opts: RequestOptions = {}): Promise<T> {
-    if (this.isClosed) return Promise.reject(new Error("JSON-RPC connection closed"));
+    if (this.closedState) return Promise.reject(new Error("JSON-RPC connection closed"));
     if (opts.signal?.aborted) return Promise.reject(new Error(`Request ${method} aborted`));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -80,7 +84,7 @@ export class JsonRpcConnection {
   }
 
   notify(method: string, params: unknown): void {
-    if (this.isClosed) return;
+    if (this.closedState) return;
     this.write({ jsonrpc: "2.0", method, params });
   }
 
@@ -101,8 +105,8 @@ export class JsonRpcConnection {
   }
 
   close(reason?: Error): void {
-    if (this.isClosed) return;
-    this.isClosed = true;
+    if (this.closedState) return;
+    this.closedState = true;
     const err = reason ?? new Error("JSON-RPC connection closed");
     for (const entry of this.pending.values()) {
       entry.cleanup();
@@ -172,10 +176,10 @@ export class JsonRpcConnection {
     }
     try {
       const result = await handler(message.params);
-      if (this.isClosed) return;
+      if (this.closedState) return;
       this.write({ jsonrpc: "2.0", id: message.id, result: result ?? null });
     } catch (err) {
-      if (this.isClosed) return;
+      if (this.closedState) return;
       this.write({
         jsonrpc: "2.0",
         id: message.id,

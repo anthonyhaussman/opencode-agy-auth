@@ -3,8 +3,10 @@ import type { BridgeToolDef } from "./mcp-bridge";
 /** Longest signature rendered for one tool, in characters. */
 export const SIGNATURE_MAX_CHARS = 300;
 
-/** Object levels expanded inside one argument before collapsing to `object`. */
+/** Object, array, and union levels expanded inside one argument before collapsing. */
 const MAX_DEPTH = 3;
+
+const VALID_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "null", "array", "object"]);
 
 type Schema = Record<string, unknown>;
 
@@ -25,12 +27,26 @@ function fields(s: Schema, depth: number, maxDepth: number): string {
 
 function render(s: unknown, depth: number, maxDepth: number): string {
   if (!isSchema(s)) return "any";
-  if (Array.isArray(s.enum)) return s.enum.map((v) => JSON.stringify(v)).join("|");
+  if (Array.isArray(s.enum) && s.enum.length > 0) return s.enum.map((v) => JSON.stringify(v)).join("|");
   if ("const" in s) return JSON.stringify(s.const);
-  const union = Array.isArray(s.anyOf) ? s.anyOf : Array.isArray(s.oneOf) ? s.oneOf : undefined;
-  if (union) return union.map((u) => render(u, depth, maxDepth)).join("|");
-  if (Array.isArray(s.type)) return s.type.join("|");
-  if (s.type === "array") return `[${render(s.items, depth, maxDepth)}]`;
+  const union =
+    Array.isArray(s.anyOf) && s.anyOf.length > 0
+      ? s.anyOf
+      : Array.isArray(s.oneOf) && s.oneOf.length > 0
+        ? s.oneOf
+        : undefined;
+  if (union) {
+    if (depth >= maxDepth) return "any";
+    return union.map((u) => render(u, depth + 1, maxDepth)).join("|");
+  }
+  if (Array.isArray(s.type)) {
+    const types = s.type.filter((t): t is string => typeof t === "string" && VALID_SCHEMA_TYPES.has(t));
+    return types.length > 0 ? types.join("|") : "any";
+  }
+  if (s.type === "array") {
+    if (depth >= maxDepth) return "[any]";
+    return `[${render(s.items, depth + 1, maxDepth)}]`;
+  }
   if (s.type === "object" || properties(s)) {
     if (!properties(s) || depth >= maxDepth) return "object";
     return `{${fields(s, depth + 1, maxDepth)}}`;

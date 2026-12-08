@@ -5,7 +5,14 @@ import { AGY_ACP_PROVIDER_ID, KIND_HEADER, MODELS_STARTUP_WAIT_MS, SESSION_HEADE
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
 import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
-import { publishStatus, registerIntegration, resolveAuth, statusFromProbe, type AgyAcpStatus } from "./register-auth";
+import {
+  normalizeAgyPath,
+  publishStatus,
+  registerIntegration,
+  resolveAuth,
+  statusFromProbe,
+  type AgyAcpStatus,
+} from "./register-auth";
 import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
 import { SessionStore } from "./session-sync";
 
@@ -105,7 +112,8 @@ export async function registerAgyAcpProvider(
   const sessionCwds = new Map<string, string>();
   let cwdEpoch = 0;
 
-  const resolvedIntegrationAgyPath = (): string | undefined => (probe?.status === "ready" ? probe.path : undefined);
+  const resolvedIntegrationAgyPath = (): string | undefined =>
+    probe?.status === "ready" ? normalizeAgyPath(probe.path) : undefined;
   const reloadIntegration = () => {
     if (typeof ctx.integration?.reload !== "function") return;
     try {

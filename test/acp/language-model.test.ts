@@ -1082,9 +1082,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("replaces the caller system prompt in compaction side calls", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective")], reply: END }, CLOSE], {
-      deps: { bridgeConnectTimeoutMs: 1 },
-    });
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective")], reply: END }, CLOSE]);
     const parts = await run(h, opts([system("You are an explorer"), user("hello")], SIDE("compaction")));
     expect(errorsOf(parts)).toHaveLength(0);
     const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
@@ -1093,9 +1091,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("keeps the caller system prompt and skips compaction text in title side calls", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("T")], reply: END }, CLOSE], {
-      deps: { bridgeConnectTimeoutMs: 1 },
-    });
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("T")], reply: END }, CLOSE]);
     await run(h, opts([system("Generate a title"), user("hello")], SIDE("title")));
     const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
     expect(append).not.toContain(COMPACTION_SYSTEM_TEXT);
@@ -1104,9 +1100,7 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("budgets compaction side-call prompts so the trailing template survives under MAX_PROMPT_BYTES", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective\nDone")], reply: END }, CLOSE], {
-      deps: { bridgeConnectTimeoutMs: 1 },
-    });
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective\nDone")], reply: END }, CLOSE]);
     const template = "<template>\n## Objective\n## Work State\n## Next Move\n</template>";
     const parts = await run(
       h,
@@ -1250,7 +1244,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(second).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(2);
 
-    // Non-dead session/new failure surfaces directly without respawning.
+    // Non-dead session/new JsonRpcError surfaces directly and keeps the warm process pooled.
     const h2 = harness([
       INIT,
       AUTH,
@@ -1258,10 +1252,20 @@ describe("AgyAcpLanguageModel", () => {
       { expect: "session/prompt", notify: [chunk("Ok")], reply: END },
       CLOSE,
       { expect: "session/new", error: { code: -32603, message: "bad session params" } },
+      { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
+      { expect: "session/prompt", notify: [chunk("Still warm", "agent_message_chunk", "s2")], reply: END },
+      CLOSE,
     ]);
     expect(textOf(await run(h2, opts([user("one")], SIDE("title"))))).toBe("Ok");
+    const warm2 = h2.deps.pool.get(SIDE_POOL_KEY);
     const failed = await run(h2, opts([user("two")], SIDE("title")));
     expect(errorsOf(failed).map((e) => e.error.message)).toEqual(["bad session params"]);
+    expect(h2.starts()).toHaveLength(1);
+    expect(h2.deps.pool.get(SIDE_POOL_KEY)).toBe(warm2);
+    expect(warm2?.dead).toBe(false);
+    const afterRpcErr = await run(h2, opts([user("three")], SIDE("title")));
+    expect(errorsOf(afterRpcErr)).toHaveLength(0);
+    expect(textOf(afterRpcErr)).toBe("Still warm");
     expect(h2.starts()).toHaveLength(1);
 
     // Respawn is strictly bounded to once even if the respawned warm process also dies during retry openSession.
@@ -1276,6 +1280,79 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(bounded)).toHaveLength(1);
     expect(errorsOf(bounded)[0].error.code).toBe("crash");
     expect(h3.starts()).toHaveLength(2);
+  });
+
+  it("evicts a timed-out warm side process during openSession without in-turn respawn and recovers on the next call", async () => {
+    const h = harness(
+      {
+        runs: [
+          [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("One")], reply: END }, CLOSE, { expect: "session/new" }],
+          [
+            INIT,
+            AUTH,
+            { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
+            { expect: "session/prompt", notify: [chunk("Fresh", "agent_message_chunk", "s2")], reply: END },
+            CLOSE,
+          ],
+        ],
+      },
+      { deps: { controlTimeoutMs: 50 } },
+    );
+    expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("One");
+    const wedged = h.deps.pool.get(SIDE_POOL_KEY)!;
+    expect(wedged.dead).toBe(false);
+    expect(wedged.proc.connectionClosed).toBe(false);
+
+    const timedOut = await run(h, opts([user("stuck")], SIDE("title")));
+    const errors = errorsOf(timedOut);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.message).toMatch(/session\/new timed out after 50ms/);
+    expect(finishOf(timedOut)).toBeUndefined();
+    expect(h.starts()).toHaveLength(1);
+    expect(h.deps.pool.get(SIDE_POOL_KEY)).toBeUndefined();
+    expect(wedged.dead).toBe(true);
+
+    const recovered = await run(h, opts([user("next")], SIDE("title")));
+    expect(errorsOf(recovered)).toHaveLength(0);
+    expect(textOf(recovered)).toBe("Fresh");
+    expect(finishOf(recovered).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(2);
+  });
+
+  it("evicts and transparently respawns when openSession hits EPIPE before child close", async () => {
+    const h = harness({
+      runs: [
+        [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("One")], reply: END }, CLOSE],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("Recovered", "agent_message_chunk", "s2")], reply: END },
+          CLOSE,
+        ],
+      ],
+    });
+    expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("One");
+    const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
+    const stdin = (warm.proc as any).child.stdin;
+    let deadAtEpipe: boolean | undefined;
+    let closedAtEpipe: boolean | undefined;
+    vi.spyOn(stdin, "write").mockImplementationOnce((() => {
+      stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      deadAtEpipe = warm.dead;
+      closedAtEpipe = warm.proc.connectionClosed;
+      return false;
+    }) as any);
+
+    const second = await run(h, opts([user("two")], SIDE("title")));
+    expect(deadAtEpipe).toBe(false);
+    expect(closedAtEpipe).toBe(true);
+    expect(errorsOf(second)).toHaveLength(0);
+    expect(textOf(second)).toBe("Recovered");
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(2);
+    expect(warm.dead).toBe(true);
+    expect(h.deps.pool.get(SIDE_POOL_KEY)).not.toBe(warm);
   });
 
   it("aborting a side call during auth-change disposal releases the pending slot and disposes the late session", async () => {
