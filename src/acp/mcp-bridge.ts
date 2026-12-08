@@ -6,6 +6,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { STILL_RUNNING_TEXT } from "./constants";
+import { toolSignature } from "./tool-signature";
 
 export type JSONSchema7 = Record<string, unknown>;
 
@@ -257,7 +258,9 @@ export class McpBridge {
           const detail = ajv.errorsText(validate.errors);
           log?.(`invalid input for ${name}: ${detail}`);
           pending.abandon(name, input);
-          return errorResult(`Invalid input for OpenCode tool ${name}: ${detail}`);
+          const sig = toolSignature(tools.find((t) => t.name === name)!);
+          const hint = sig === name ? "" : `. Expected arguments: ${sig}`;
+          return errorResult(`Invalid input for OpenCode tool ${name}: ${detail}${hint}`);
         }
         const outcome = await pending.claim(name, input);
         return {

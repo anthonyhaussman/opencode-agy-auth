@@ -357,3 +357,13 @@ Observed via `AGY_ACP_DEBUG=1` on compaction side calls in OpenCode 2.4.3 and ve
 - Across independent runs (390 KB, 605 KB, and 642 KB prompts; system prompts from 17 KB to 134 KB), the kept user payload was identically `191,581` bytes regardless of total prompt size.
 - When `decideSync()` emits an unbounded `<conversation-checkpoint>` followed by a trailing user block (such as OpenCode's compaction `<template>`), tail-truncation cuts off recent history and drops the trailing block completely.
 - Mitigation: `session-sync.ts` budgets single-step prompts under `MAX_PROMPT_BYTES` (`160,000` UTF-8 bytes, ~32 KB headroom), reserving trailing user blocks first and progressively shrinking `<conversation-checkpoint>` oldest-first (tool outputs -> oversized tool-call inputs -> older reasoning -> oldest entries -> UTF-8-safe clamp). Compaction throwaway side calls also omit the primary agent's `ctx.system` (zero prompt-cache reuse on throwaway sessions and conflicting agent instructions).
+
+## Hollow bridge tool arguments (agy 1.5.22 and 1.5.26)
+
+Observed on `compress` (DCP) calls after a large checkpoint replay; verified in agy's own trajectory database (`~/.gemini/antigravity-cli/conversations/<id>.db`, table `steps`), so the arguments were already empty before reaching the bridge:
+
+- agy 1.5.22 emitted `{"content":[null,null,null],"topic":"..."}`, then a probe `{"content":[null],"topic":"temp"}`.
+- agy 1.5.26 emitted `{}`, then `{"content":{},"topic":"check"}`, then `{"content":[{}],"topic":"check"}`; the fourth call was correct.
+- Cause: `call_mcp_tool` takes a schemaless `Arguments` object, and the model only learns nested shapes from agy's schema cache (`~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/<tool>.json`). That cache is shared by every agy session and rewritten on each `tools/list`, so a session with a different tool set can remove a tool's schema (`compress.json` was missing when checked).
+- Flat tools (`read`, `shell`) survive because their argument names are guessable; `compress` nests objects inside an array.
+- Mitigation: `renderToolIndex()` now lists a compact signature per tool in the system prompt append (`src/acp/tool-signature.ts`, such as `compress(topic: string, content: [{startId: string, endId: string, summary: string}])`, capped at 300 characters), and bridge validation errors end with `Expected arguments: <signature>`. The model no longer depends on the shared cache.

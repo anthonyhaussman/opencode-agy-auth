@@ -4,6 +4,7 @@ import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
+import { toolSignature } from "./tool-signature";
 import type { AcpContentBlock } from "./process";
 
 export interface SessionRecord {
@@ -135,10 +136,13 @@ export function renderToolIndex(tools: BridgeToolDef[]): string {
   if (tools.length === 0) return "";
   const lines = tools.map((t) => {
     const first = (t.description ?? "").split("\n")[0]?.trim() ?? "";
-    return first ? `- ${t.name}: ${first}` : `- ${t.name}`;
+    const sig = toolSignature(t);
+    return first ? `- ${sig}: ${first}` : `- ${sig}`;
   });
   return [
-    "OpenCode tools are available through the call_mcp_tool built-in with ServerName opencode-bridge_bridge. Available tools:",
+    "OpenCode tools are available through the call_mcp_tool built-in with ServerName opencode-bridge_bridge. " +
+      "Pass the tool arguments in Arguments, following each signature below (? marks optional; [T] is an array of T). " +
+      "Available tools:",
     ...lines,
   ].join("\n");
 }

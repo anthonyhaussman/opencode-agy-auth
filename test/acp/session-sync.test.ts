@@ -122,6 +122,32 @@ describe("renderCheckpoint / renderToolIndex", () => {
     expect(out.match(/beta/g)).toHaveLength(1);
     expect(renderToolIndex([])).toBe("");
   });
+
+  it("tool index shows argument shapes", () => {
+    const out = renderToolIndex([
+      {
+        name: "compress",
+        description: "Collapse a range.\nmore",
+        inputSchema: {
+          type: "object",
+          properties: {
+            topic: { type: "string" },
+            content: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { startId: { type: "string" }, endId: { type: "string" } },
+                required: ["startId", "endId"],
+              },
+            },
+          },
+          required: ["topic", "content"],
+        },
+      },
+    ]);
+    expect(out).toContain("- compress(topic: string, content: [{startId: string, endId: string}]): Collapse a range.");
+    expect(out).toContain("Arguments");
+  });
 });
 
 describe("decideSync", () => {

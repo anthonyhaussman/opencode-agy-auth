@@ -146,6 +146,7 @@ describe("McpBridge", () => {
     const bad = await client.callTool({ name: "read", arguments: { path: 5 } });
     expect(bad.isError).toBe(true);
     expect(text(bad)).toContain("read");
+    expect(text(bad)).toContain("Expected arguments: read(path: string)");
     const unknown = await client.callTool({ name: "nope", arguments: {} });
     expect(unknown.isError).toBe(true);
     expect(text(unknown)).toContain("nope");
