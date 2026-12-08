@@ -933,6 +933,32 @@ describe("registerAgyAcpProvider: integration and auth", () => {
     });
   });
 
+  it("ready probe with whitespace-only path does not trigger integration.reload and falls back to external auth", async () => {
+    const { ctx, rec } = fakeCtx();
+    let resolveProbe!: (p: AgyProbe) => void;
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe: () => new Promise<AgyProbe>((r) => (resolveProbe = r)),
+      installer: async () => {},
+      store: new SessionStore(path.join(dir, "sessions-ws-path.json")),
+      pool: new AgyProcessPool(),
+      log: vi.fn(),
+      listModels: async () => ({ models: [], recognized: true }),
+      modelsStartupWaitMs: 0,
+    });
+    regs.push(reg);
+
+    resolveProbe(ready("   "));
+    await reg.ready;
+
+    expect(rec.integrationReload).not.toHaveBeenCalled();
+    await rec.apply();
+    const methods = rec.methods.map((m) => m.method);
+    expect(methods.find((m) => m.id === "oauth-personal")).toMatchObject({ type: "external" });
+    expect("command" in methods.find((m) => m.id === "oauth-personal")).toBe(false);
+    expect(methods.find((m) => m.id === "oauth-business")).toMatchObject({ type: "external" });
+    expect("command" in methods.find((m) => m.id === "oauth-business")).toBe(false);
+  });
+
   it("handles runProbe vs registerIntegration race timings cleanly without spurious or missed reloads", async () => {
     const runTransform = async (fn: any, rec: Recorder) => {
       rec.methods = [];

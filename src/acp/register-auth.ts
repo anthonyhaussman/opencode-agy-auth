@@ -61,6 +61,10 @@ function commandMethod(
   };
 }
 
+export function normalizeAgyPath(agyPath?: string): string | undefined {
+  return agyPath && agyPath.trim().length > 0 ? agyPath : undefined;
+}
+
 /**
  * Auth methods, mapped to agy's ACP `authMethods`. When `agyPath` is available,
  * Google login methods use native OpenCode v2 `type: "command"` (`agy acp --login`);
@@ -68,7 +72,7 @@ function commandMethod(
  * never touches agy's OAuth tokens. The API key is stored by OpenCode (method type `key`).
  */
 export function buildAuthMethods(agyPath?: string): AgyAcpAuthMethodRegistration[] {
-  const commandPath = agyPath && agyPath.trim().length > 0 ? agyPath : undefined;
+  const commandPath = normalizeAgyPath(agyPath);
   return [
     commandPath
       ? commandMethod("oauth-personal", OAUTH_PERSONAL_LABEL, commandPath)

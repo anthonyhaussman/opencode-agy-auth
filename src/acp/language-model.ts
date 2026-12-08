@@ -13,6 +13,7 @@ import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock, PromptResult } from "./process";
+import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
 import { decideSync, fingerprintOf, hashMessage, renderToolIndex, type SyncDecision } from "./session-sync";
 import { mapStopReason, mapUsage } from "./stream-map";
@@ -446,10 +447,12 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         try {
           opened = await waitBounded(opening, o.abortSignal);
         } catch (error) {
-          if (live.dead && !respawned) {
+          if (error instanceof JsonRpcError) throw error;
+          const closed = live.dead || live.proc.connectionClosed;
+          if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+          else await live.dispose();
+          if (closed && !respawned) {
             respawned = true;
-            if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
-            else await live.dispose();
             continue;
           }
           throw error;

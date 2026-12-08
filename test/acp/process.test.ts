@@ -428,6 +428,7 @@ describe("AgyAcpProcess", () => {
   it("times out session/new after controlTimeoutMs", async () => {
     const t = setup([INIT, { expect: "session/new" }], { controlTimeoutMs: 50 });
     const p = await t.start();
+    expect(p.connectionClosed).toBe(false);
     const result = await Promise.race([
       p.newSession({ cwd: "/w" }).then(
         () => "resolved",
@@ -436,6 +437,9 @@ describe("AgyAcpProcess", () => {
       sleep(300).then(() => "hung"),
     ]);
     expect(result).toMatch(/session\/new timed out after 50ms/);
+    expect(p.connectionClosed).toBe(false);
+    await p.dispose();
+    expect(p.connectionClosed).toBe(true);
   });
 
   it("times out session/resume after controlTimeoutMs", async () => {

@@ -53,6 +53,8 @@ export interface AgyAcpDeps {
   cancelSettleTimeoutMs?: number;
   /** agy idle-kill delay (tests); defaults to IDLE_TIMEOUT_MS. */
   idleTimeoutMs?: number;
+  /** agy RPC control timeout (tests); defaults to RPC_CONTROL_TIMEOUT_MS. */
+  controlTimeoutMs?: number;
 }
 
 export type TurnEvent =
@@ -194,6 +196,7 @@ export class LiveSession implements PoolEntry {
         }),
         authMethod: config.auth.method,
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
+        ...(deps.controlTimeoutMs === undefined ? {} : { controlTimeoutMs: deps.controlTimeoutMs }),
       });
       live = new LiveSession(proc, bridge, pending, config, deps.log, deps.onContextLimit);
       const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
