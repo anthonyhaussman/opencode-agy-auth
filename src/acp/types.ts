@@ -62,12 +62,17 @@ export interface OpenCodeV2SessionHook {
   ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
 }
 
+export interface OpenCodeV2SessionInfo {
+  location?: { directory?: string };
+  fork?: { sessionID?: string };
+}
+
 export interface OpenCodeV2SessionRegistry {
   hook: OpenCodeV2SessionHook;
   prompt?: (input: any) => Promise<any> | any;
   get?: (input: { sessionID: string }) =>
-    | Promise<{ location?: { directory?: string } } | undefined>
-    | { location?: { directory?: string } }
+    | Promise<OpenCodeV2SessionInfo | undefined>
+    | OpenCodeV2SessionInfo
     | undefined;
 }
 

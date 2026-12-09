@@ -8,14 +8,29 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "./constants";
+import {
+  AGY_ACP_PROVIDER_ID,
+  CANCEL_SETTLE_TIMEOUT_MS,
+  FORK_HEADER,
+  KIND_HEADER,
+  SESSION_HEADER,
+  SIDE_POOL_KEY,
+} from "./constants";
 import { AgyAcpError, toAgyError } from "./errors";
-import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
+import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock, PromptResult } from "./process";
 import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
-import { decideSync, fingerprintOf, hashMessage, renderToolIndex, type SyncDecision } from "./session-sync";
+import {
+  decideForkDelta,
+  decideSync,
+  fingerprintOf,
+  hashMessage,
+  renderToolIndex,
+  type SessionRecord,
+  type SyncDecision,
+} from "./session-sync";
 import { mapStopReason, mapUsage } from "./stream-map";
 
 export type { AgyAcpDeps } from "./live-session";
@@ -101,9 +116,15 @@ export const EMPTY_REPLY_TEXT =
 
 interface CallContext {
   key: string | undefined;
+  sourceSessionId: string | undefined;
+  forkSourceKey: string | undefined;
   kind: string | undefined;
   system: string;
   tools: BridgeToolDef[];
+}
+
+function authKeyOf(auth: AgyAuth): string {
+  return `${auth.method}:${auth.identity}`;
 }
 
 function headerValue(headers: Record<string, string | undefined> | undefined, name: string): string | undefined {
@@ -129,11 +150,16 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
     .filter((m) => m.role === "system")
     .map((m) => m.content as string)
     .join("\n\n");
-  // Side calls (title, summary, compaction...) run in a throwaway agy session so
+  // Side calls (title, summary, compaction, generate...) run in a throwaway agy session so
   // they never touch the stored conversation of the primary session.
   const kind = headerValue(o.headers, KIND_HEADER);
-  const key = kind && kind !== "primary" ? undefined : headerValue(o.headers, SESSION_HEADER);
-  return { warnings, ctx: { key, kind, system, tools } };
+  const sessionId = headerValue(o.headers, SESSION_HEADER);
+  const isSide = Boolean(kind && kind !== "primary");
+  const key = isSide ? undefined : sessionId;
+  const sourceSessionId = isSide ? sessionId : undefined;
+  const rawForkSource = !isSide ? headerValue(o.headers, FORK_HEADER) : undefined;
+  const forkSourceKey = rawForkSource && rawForkSource !== key ? rawForkSource : undefined;
+  return { warnings, ctx: { key, sourceSessionId, forkSourceKey, kind, system, tools } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -317,6 +343,19 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         record?.fingerprint === fingerprint && !record.interrupted && !record.pendingTurn
           ? record.agySessionId
           : undefined;
+      // On the first turn of an OpenCode forked session, fork the parent's clean agy session
+      // only when its stored messages are an exact prefix of this prompt (tip fork).
+      let forkParent: SessionRecord | undefined;
+      if (!record && ctx.forkSourceKey && !deps.pool.get(ctx.forkSourceKey)?.turn) {
+        const candidate = await deps.store.get(ctx.forkSourceKey);
+        if (
+          candidate &&
+          candidate.fingerprint === fingerprint &&
+          decideForkDelta(candidate, o.prompt) !== undefined
+        ) {
+          forkParent = candidate;
+        }
+      }
       const acquired = await waitBounded(
         deps.pool.acquire(key, fingerprint, () => {
           created = true;
@@ -326,7 +365,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             tools: ctx.tools,
             session: this.sessionParams(ctx, ctx.tools, cwd),
             auth,
-            ...(resumeId ? { resumeId } : {}),
+            ...(resumeId ? { resumeId } : forkParent ? { forkFromId: forkParent.agySessionId } : {}),
           });
         }),
         o.abortSignal,
@@ -336,10 +375,18 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         return;
       }
       const live = acquired.value;
-      // A new process holds no history unless it resumed the stored agy session: replay everything
+      const forkedParent = created && live.forked ? forkParent : undefined;
+      if (forkedParent) {
+        live.record = { ...forkedParent, agySessionId: live.agySessionId! };
+      }
+      // A new process holds no history unless it resumed or forked an agy session: replay everything
       // (unless the config changed, which decideSync reports).
-      const fresh = created && !live.resumed && record?.fingerprint === fingerprint;
-      const decision = decideSync(fresh ? undefined : record, o.prompt, fingerprint);
+      const syncRecord = forkedParent
+        ? forkedParent
+        : created && !live.resumed && record?.fingerprint === fingerprint
+          ? undefined
+          : record;
+      const decision = decideSync(syncRecord, o.prompt, fingerprint);
       if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
       const previous = live.turn;
@@ -407,8 +454,26 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     ]
       .filter(Boolean)
       .join("\n\n");
-    const session = this.sessionParams({ ...ctx, system: sideCallSystem }, []);
-    const blocks = decideSync(undefined, o.prompt, "").blocks;
+    const sideCwd = ctx.sourceSessionId ? await this.resolveSessionCwd(ctx.sourceSessionId) : deps.cwd;
+    const session = this.sessionParams({ ...ctx, system: sideCallSystem }, [], sideCwd);
+    const fallbackBlocks = decideSync(undefined, o.prompt, "").blocks;
+    // Compaction and ctx.session.generate can fork the primary agy session on opencode-side
+    // when its stored messages are a clean exact prefix of this prompt.
+    let forkCandidate: { sourceAgySessionId: string; deltaBlocks: AcpContentBlock[] } | undefined;
+    if (
+      (ctx.kind === "compaction" || ctx.kind === "generate") &&
+      ctx.sourceSessionId &&
+      !deps.pool.get(ctx.sourceSessionId)?.turn
+    ) {
+      const sourceRecord = await deps.store.get(ctx.sourceSessionId);
+      const authMatches = !sourceRecord?.authKey || sourceRecord.authKey === authKeyOf(auth);
+      if (sourceRecord && authMatches) {
+        const deltaBlocks = decideForkDelta(sourceRecord, o.prompt);
+        if (deltaBlocks) {
+          forkCandidate = { sourceAgySessionId: sourceRecord.agySessionId, deltaBlocks };
+        }
+      }
+    }
     // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
     let respawned = false;
     for (let attempt = 0; attempt <= 1; ) {
@@ -429,6 +494,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             sideCall: true,
             session,
             auth,
+            ...(forkCandidate ? { forkFromId: forkCandidate.sourceAgySessionId } : {}),
           });
         }),
         o.abortSignal,
@@ -441,7 +507,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       const live = acquired.value;
       if (!created) {
         live.config.session = session;
-        const opening = live.openSession();
+        const opening = forkCandidate ? live.forkOrOpen(forkCandidate.sourceAgySessionId) : live.openSession();
         let opened;
         try {
           opened = await waitBounded(opening, o.abortSignal);
@@ -463,6 +529,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           return;
         }
       }
+      const usedFork = live.forked && forkCandidate !== undefined;
+      if (forkCandidate && !usedFork) forkCandidate = undefined;
+      const blocks = usedFork ? forkCandidate!.deltaBlocks : fallbackBlocks;
       const idPrefix = attempt > 0 ? `r${attempt}-` : "";
       let outcome: StepResult;
       try {
@@ -712,6 +781,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     live.record = {
       agySessionId: live.agySessionId!,
       fingerprint: live.config.fingerprint,
+      authKey: authKeyOf(live.config.auth),
       messageHashes: o.prompt.filter((m) => m.role !== "system").map(hashMessage),
       interrupted: false,
       ...(pendingTurn ? { pendingTurn: true } : {}),

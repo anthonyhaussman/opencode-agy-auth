@@ -8,7 +8,14 @@ import type {
   LanguageModelV3StreamPart,
 } from "@ai-sdk/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AGY_SIDE_SPAWN_ARGS, CANCELLED_TEXT, MAX_PROMPT_BYTES, SIDE_POOL_KEY, STILL_RUNNING_TEXT } from "../../src/acp/constants";
+import {
+  AGY_SIDE_SPAWN_ARGS,
+  CANCELLED_TEXT,
+  FORK_HEADER,
+  MAX_PROMPT_BYTES,
+  SIDE_POOL_KEY,
+  STILL_RUNNING_TEXT,
+} from "../../src/acp/constants";
 import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
 import {
   AgyAcpLanguageModel,
@@ -3771,6 +3778,522 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
       rest.push(value);
     }
     expect(errorsOf(rest).map((e) => e.error.message)).toEqual(["done"]);
+  });
+});
+
+describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => {
+  const INIT_FORK = {
+    expect: "initialize",
+    reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+  };
+  const asst = (text: string): LanguageModelV3Message => ({ role: "assistant", content: [{ type: "text", text }] });
+  const textOf = (parts: LanguageModelV3StreamPart[]) =>
+    parts
+      .filter((p) => p.type === "text-delta")
+      .map((p: any) => p.delta)
+      .join("");
+
+  it("forks the parent agy session on a tip fork and sends only the delta message", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-parent", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-parent")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/fork", reply: { sessionId: "s-child", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a2", "agent_message_chunk", "s-child")], reply: END },
+          { expect: "session/prompt", notify: [chunk("a3", "agent_message_chunk", "s-child")], reply: END },
+        ],
+      ],
+    });
+
+    const p1 = await run(h, opts([system("SYS"), user("u1")], {}, "ses-parent"));
+    expect(textOf(p1)).toBe("a1");
+
+    const c1 = await run(
+      h,
+      opts([system("SYS"), user("u1"), asst("a1"), user("u2")], {
+        headers: { "X-OpenCode-Session-Id": "ses-child", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(errorsOf(c1)).toHaveLength(0);
+    expect(textOf(c1)).toBe("a2");
+    expect(h.recv("session/fork")).toHaveLength(1);
+    expect(h.recv("session/fork")[0].message.params.sessionId).toBe("s-parent");
+    expect(h.recv("session/new")).toHaveLength(1); // parent only; child used session/fork
+    const childPrompt1 = h.recv("session/prompt")[1].message.params;
+    expect(childPrompt1).toEqual({ sessionId: "s-child", prompt: [{ type: "text", text: "u2" }] });
+    expect((await h.deps.store.get("ses-child"))?.agySessionId).toBe("s-child");
+
+    // Child turn 2 continues directly on s-child without re-forking.
+    const c2 = await run(
+      h,
+      opts([system("SYS"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3")], {
+        headers: { "X-OpenCode-Session-Id": "ses-child", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(textOf(c2)).toBe("a3");
+    expect(h.recv("session/fork")).toHaveLength(1);
+    expect(h.recv("session/prompt")[2].message.params).toEqual({
+      sessionId: "s-child",
+      prompt: [{ type: "text", text: "u3" }],
+    });
+  });
+
+  it("skips session/fork on a mid-conversation fork and replays only the kept branch", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-parent", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-parent")], reply: END },
+          { expect: "session/prompt", notify: [chunk("a2", "agent_message_chunk", "s-parent")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-branch", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("b2", "agent_message_chunk", "s-branch")], reply: END },
+        ],
+      ],
+    });
+
+    await run(h, opts([system("SYS"), user("u1")], {}, "ses-parent"));
+    await run(h, opts([system("SYS"), user("u1"), asst("a1"), user("u2")], {}, "ses-parent"));
+
+    // Forked after u1/a1 (before u2): parent agy session already contains u2/a2 so must NOT fork.
+    const branch = await run(
+      h,
+      opts([system("SYS"), user("u1"), asst("a1"), user("branch-q")], {
+        headers: { "X-OpenCode-Session-Id": "ses-branch", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(errorsOf(branch)).toHaveLength(0);
+    expect(textOf(branch)).toBe("b2");
+    expect(h.recv("session/fork")).toHaveLength(0);
+    expect(h.recv("session/new")).toHaveLength(2);
+    const branchPrompt = h.recv("session/prompt")[2].message.params.prompt;
+    expect(branchPrompt[0].text).toContain("<conversation-checkpoint>");
+    expect(branchPrompt[0].text).toContain("u1");
+    expect(branchPrompt[0].text).not.toContain("u2");
+    expect(branchPrompt[1]).toEqual({ type: "text", text: "branch-q" });
+  });
+
+  it("falls back to session/new with full checkpoint replay when session/fork fails or is unsupported", async () => {
+    // 1. session/fork returns -32002 (expired/unknown parent session) -> fallback to session/new + replay
+    const h1 = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-parent", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-parent")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/fork", error: { code: -32002, message: "session not found" } },
+          { expect: "session/new", reply: { sessionId: "s-fallback", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a2", "agent_message_chunk", "s-fallback")], reply: END },
+        ],
+      ],
+    });
+    await run(h1, opts([system("SYS"), user("u1")], {}, "ses-parent"));
+    const c1 = await run(
+      h1,
+      opts([system("SYS"), user("u1"), asst("a1"), user("u2")], {
+        headers: { "X-OpenCode-Session-Id": "ses-child", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(errorsOf(c1)).toHaveLength(0);
+    expect(textOf(c1)).toBe("a2");
+    expect(h1.recv("session/fork")).toHaveLength(1);
+    expect(h1.recv("session/new")).toHaveLength(2);
+    expect(h1.recv("session/prompt")[1].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+    expect(h1.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("session/fork failed"));
+
+    // 2. Older agy without sessionCapabilities.fork -> skips session/fork and replays cleanly
+    const h2 = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-parent", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-parent")], reply: END },
+        ],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-old", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a2", "agent_message_chunk", "s-old")], reply: END },
+        ],
+      ],
+    });
+    await run(h2, opts([system("SYS"), user("u1")], {}, "ses-parent"));
+    const c2 = await run(
+      h2,
+      opts([system("SYS"), user("u1"), asst("a1"), user("u2")], {
+        headers: { "X-OpenCode-Session-Id": "ses-child", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(errorsOf(c2)).toHaveLength(0);
+    expect(textOf(c2)).toBe("a2");
+    expect(h2.recv("session/fork")).toHaveLength(0);
+    expect(h2.recv("session/prompt")[1].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+  });
+
+  it("skips session/fork when parent fingerprint differs or parent has an in-flight turn", async () => {
+    // 1. Fingerprint mismatch (different system prompt) -> session/new + replay
+    const h1 = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-parent", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-parent")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-child", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a2", "agent_message_chunk", "s-child")], reply: END },
+        ],
+      ],
+    });
+    await run(h1, opts([system("SYS-A"), user("u1")], {}, "ses-parent"));
+    const c1 = await run(
+      h1,
+      opts([system("SYS-B"), user("u1"), asst("a1"), user("u2")], {
+        headers: { "X-OpenCode-Session-Id": "ses-child", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(textOf(c1)).toBe("a2");
+    expect(h1.recv("session/fork")).toHaveLength(0);
+
+    // 2. Parent has an active in-flight turn -> child skips session/fork instead of racing
+    const pool = new AgyProcessPool<LiveSession>();
+    const store = new SessionStore(path.join(mkdtempSync(path.join(os.tmpdir(), "agy-fork-busy-")), "s.json"));
+    const parent = harness(
+      [
+        INIT_FORK,
+        AUTH,
+        { expect: "session/new", reply: { sessionId: "s-parent", models: NEW.reply.models } },
+        { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-parent")], reply: END },
+        { expect: "session/prompt", notify: [chunk("streaming", "agent_message_chunk", "s-parent")] },
+      ],
+      { pool, store },
+    );
+    const child = harness(
+      [
+        INIT_FORK,
+        AUTH,
+        { expect: "session/new", reply: { sessionId: "s-child", models: NEW.reply.models } },
+        { expect: "session/prompt", notify: [chunk("child-ok", "agent_message_chunk", "s-child")], reply: END },
+      ],
+      { pool, store, deps: { cwd: parent.dir } },
+    );
+    await run(parent, opts([system("SYS"), user("u1")], {}, "ses-parent"));
+    const ac = new AbortController();
+    const { stream } = await parent.model.doStream(
+      opts([system("SYS"), user("u1"), asst("a1"), user("busy")], { abortSignal: ac.signal }, "ses-parent"),
+    );
+    const reader = stream.getReader();
+    for (;;) {
+      const { value } = await reader.read();
+      if (value?.type === "text-delta") break;
+    }
+    const c2 = await run(
+      child,
+      opts([system("SYS"), user("u1"), asst("a1"), user("u2")], {
+        headers: { "X-OpenCode-Session-Id": "ses-child", [FORK_HEADER]: "ses-parent" },
+      }),
+    );
+    expect(textOf(c2)).toBe("child-ok");
+    expect(child.recv("session/fork")).toHaveLength(0);
+    ac.abort(new Error("stop"));
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) break;
+    }
+  });
+});
+
+describe("AgyAcpLanguageModel session/fork for compaction and generate side calls", () => {
+  const INIT_FORK = {
+    expect: "initialize",
+    reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+  };
+  const asst = (text: string): LanguageModelV3Message => ({ role: "assistant", content: [{ type: "text", text }] });
+  const textOf = (parts: LanguageModelV3StreamPart[]) =>
+    parts
+      .filter((p) => p.type === "text-delta")
+      .map((p: any) => p.delta)
+      .join("");
+  const sideHeaders = (kind: string, session = "ses-1") => ({
+    headers: { "X-OpenCode-Session-Id": session, "X-OpenCode-Request-Kind": kind },
+  });
+
+  it("forks primary session on opencode-side for compaction and reuses the warm process for generate", async () => {
+    const worktree = mkdtempSync(path.join(os.tmpdir(), "agy-side-wt-"));
+    const h = harness(
+      {
+        runs: [
+          [
+            INIT_FORK,
+            AUTH,
+            { expect: "session/new", reply: { sessionId: "s-primary", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-primary")], reply: END },
+          ],
+          [
+            INIT_FORK,
+            AUTH,
+            { expect: "session/fork", reply: { sessionId: "s-compact", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("## Objective\nDone", "agent_message_chunk", "s-compact")], reply: END },
+            CLOSE,
+            { expect: "session/fork", reply: { sessionId: "s-gen", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("Status OK", "agent_message_chunk", "s-gen")], reply: END },
+            CLOSE,
+          ],
+        ],
+      },
+      { deps: { resolveCwd: () => worktree } },
+    );
+
+    await run(h, opts([system("Primary sys"), user("u1")], {}, "ses-1"));
+    const beforeStore = await h.deps.store.get("ses-1");
+
+    // 1. Compaction spawns opencode-side, forks s-primary, sends only the compaction template, and closes the fork.
+    const compact = await run(
+      h,
+      opts([system("Primary sys"), user("u1"), asst("a1"), user("Compact using template")], sideHeaders("compaction")),
+    );
+    expect(errorsOf(compact)).toHaveLength(0);
+    expect(textOf(compact)).toBe("## Objective\nDone");
+    expect(h.starts()).toHaveLength(2);
+    expect(h.starts()[1].argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
+    expect(h.deps.pool.get(SIDE_POOL_KEY)?.bridge).toBeUndefined();
+    expect(h.recv("session/fork")[0].message.params).toEqual({
+      sessionId: "s-primary",
+      cwd: worktree,
+      mcpServers: [],
+      _meta: {
+        antigravity: {
+          systemPrompt: { append: `${COMPACTION_SYSTEM_TEXT}\n\n${SIDE_CALL_SYSTEM_TEXT}` },
+        },
+      },
+    });
+    expect(h.recv("session/prompt")[1].message.params).toEqual({
+      sessionId: "s-compact",
+      prompt: [{ type: "text", text: "Compact using template" }],
+    });
+    expect(h.recv("session/close")[0].message.params).toEqual({ sessionId: "s-compact" });
+    expect(await h.deps.store.get("ses-1")).toEqual(beforeStore);
+
+    // 2. ctx.session.generate reuses the same warm opencode-side process and forks s-primary with caller system prompt.
+    const gen = await run(
+      h,
+      opts([system("Gen sys"), user("u1"), asst("a1"), user("Summarize status")], sideHeaders("generate")),
+    );
+    expect(errorsOf(gen)).toHaveLength(0);
+    expect(textOf(gen)).toBe("Status OK");
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/fork")).toHaveLength(2);
+    expect(h.recv("session/fork")[1].message.params._meta.antigravity.systemPrompt.append).toBe(
+      `Gen sys\n\n${SIDE_CALL_SYSTEM_TEXT}`,
+    );
+    expect(h.recv("session/prompt")[2].message.params).toEqual({
+      sessionId: "s-gen",
+      prompt: [{ type: "text", text: "Summarize status" }],
+    });
+    expect(h.recv("session/close").map((e) => e.message.params.sessionId)).toEqual(["s-compact", "s-gen"]);
+    expect(await h.deps.store.get("ses-1")).toEqual(beforeStore);
+  });
+
+  it("falls back to session/new with full checkpoint when compaction session/fork fails, and skips re-forking on retry", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-primary", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-primary")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/fork", error: { code: -32002, message: "session not found" } },
+          { expect: "session/new", reply: { sessionId: "s-fb-1", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("thinking...", "agent_thought_chunk", "s-fb-1")], reply: END },
+          CLOSE,
+          // Retry after empty reply must NOT call session/fork again.
+          { expect: "session/new", reply: { sessionId: "s-fb-2", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("Summary", "agent_message_chunk", "s-fb-2")], reply: END },
+          CLOSE,
+        ],
+      ],
+    });
+
+    await run(h, opts([system("SYS"), user("u1")], {}, "ses-1"));
+    const compact = await run(
+      h,
+      opts([system("SYS"), user("u1"), asst("a1"), user("Compact now")], sideHeaders("compaction")),
+    );
+    expect(errorsOf(compact)).toHaveLength(0);
+    expect(textOf(compact)).toBe("Summary");
+    expect(h.recv("session/fork")).toHaveLength(1);
+    expect(h.recv("session/new")).toHaveLength(3); // primary + s-fb-1 + s-fb-2
+    expect(h.recv("session/prompt")[1].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+    expect(h.recv("session/prompt")[2].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+    expect(h.recv("session/close").map((e) => e.message.params.sessionId)).toEqual(["s-fb-1", "s-fb-2"]);
+  });
+
+  it("retries a thinking-only forked compaction by re-forking on the warm side process", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-primary", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-primary")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/fork", reply: { sessionId: "s-f1", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("hmm", "agent_thought_chunk", "s-f1")], reply: END },
+          CLOSE,
+          { expect: "session/fork", reply: { sessionId: "s-f2", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("Compacted", "agent_message_chunk", "s-f2")], reply: END },
+          CLOSE,
+        ],
+      ],
+    });
+
+    await run(h, opts([system("SYS"), user("u1")], {}, "ses-1"));
+    const compact = await run(
+      h,
+      opts([system("SYS"), user("u1"), asst("a1"), user("Compact now")], sideHeaders("compaction")),
+    );
+    expect(errorsOf(compact)).toHaveLength(0);
+    expect(textOf(compact)).toBe("Compacted");
+    expect(h.recv("session/fork")).toHaveLength(2);
+    expect(h.recv("session/prompt")[1].message.params).toEqual({
+      sessionId: "s-f1",
+      prompt: [{ type: "text", text: "Compact now" }],
+    });
+    expect(h.recv("session/prompt")[2].message.params).toEqual({
+      sessionId: "s-f2",
+      prompt: [{ type: "text", text: "Compact now" }],
+    });
+    expect(h.recv("session/close").map((e) => e.message.params.sessionId)).toEqual(["s-f1", "s-f2"]);
+  });
+
+  it("skips session/fork for title calls, unrelated generate prompts, mutated history, or auth mismatch", async () => {
+    let authIdentity = "acct-1";
+    const h = harness(
+      {
+        runs: [
+          [
+            INIT_FORK,
+            AUTH,
+            { expect: "session/new", reply: { sessionId: "s-primary", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-primary")], reply: END },
+          ],
+          [
+            INIT_FORK,
+            AUTH,
+            // 1. title call (even with matching prefix) -> session/new
+            { expect: "session/new", reply: { sessionId: "s-title", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("Title", "agent_message_chunk", "s-title")], reply: END },
+            CLOSE,
+            // 2. standalone generate (prefix mismatch) -> session/new
+            { expect: "session/new", reply: { sessionId: "s-standalone", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("Standalone", "agent_message_chunk", "s-standalone")], reply: END },
+            CLOSE,
+            // 3. compaction with pruned/mutated earlier message -> session/new
+            { expect: "session/new", reply: { sessionId: "s-pruned", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("Pruned", "agent_message_chunk", "s-pruned")], reply: END },
+            CLOSE,
+          ],
+          [
+            INIT_FORK,
+            AUTH,
+            // 4. compaction after auth changed -> new side process + session/new (not session/fork!)
+            { expect: "session/new", reply: { sessionId: "s-auth2", models: NEW.reply.models } },
+            { expect: "session/prompt", notify: [chunk("Auth2", "agent_message_chunk", "s-auth2")], reply: END },
+            CLOSE,
+          ],
+        ],
+      },
+      { deps: { auth: async () => ({ method: "oauth-personal", identity: authIdentity }) } },
+    );
+
+    await run(h, opts([system("SYS"), user("u1")], {}, "ses-1"));
+    expect(
+      textOf(await run(h, opts([system("Title"), user("u1"), asst("a1"), user("Name it")], sideHeaders("title")))),
+    ).toBe("Title");
+    expect(textOf(await run(h, opts([system("Gen"), user("unrelated")], sideHeaders("generate"))))).toBe("Standalone");
+    expect(
+      textOf(
+        await run(h, opts([system("SYS"), user("u1-pruned"), asst("a1"), user("Compact")], sideHeaders("compaction"))),
+      ),
+    ).toBe("Pruned");
+
+    authIdentity = "acct-2";
+    expect(
+      textOf(await run(h, opts([system("SYS"), user("u1"), asst("a1"), user("Compact")], sideHeaders("compaction")))),
+    ).toBe("Auth2");
+    expect(h.recv("session/fork")).toHaveLength(0);
+  });
+
+  it("respawns a dead warm side process when session/fork hits a closed pipe", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-primary", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("a1", "agent_message_chunk", "s-primary")], reply: END },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/new", reply: { sessionId: "s-title", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("T", "agent_message_chunk", "s-title")], reply: END },
+          CLOSE,
+          // Warm side process exits right when session/fork arrives.
+          { expect: "session/fork", exit: 1 },
+        ],
+        [
+          INIT_FORK,
+          AUTH,
+          { expect: "session/fork", reply: { sessionId: "s-compact", models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("Recovered", "agent_message_chunk", "s-compact")], reply: END },
+          CLOSE,
+        ],
+      ],
+    });
+
+    await run(h, opts([system("SYS"), user("u1")], {}, "ses-1"));
+    await run(h, opts([system("Title"), user("u1")], sideHeaders("title")));
+    const compact = await run(
+      h,
+      opts([system("SYS"), user("u1"), asst("a1"), user("Compact now")], sideHeaders("compaction")),
+    );
+    expect(errorsOf(compact)).toHaveLength(0);
+    expect(textOf(compact)).toBe("Recovered");
+    expect(h.starts()).toHaveLength(3);
+    expect(h.recv("session/fork")).toHaveLength(2);
+    expect(h.recv("session/prompt")[2].message.params).toEqual({
+      sessionId: "s-compact",
+      prompt: [{ type: "text", text: "Compact now" }],
+    });
   });
 });
 

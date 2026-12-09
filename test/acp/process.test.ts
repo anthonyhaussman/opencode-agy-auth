@@ -356,6 +356,65 @@ describe("AgyAcpProcess", () => {
     await expect(p.resumeSession("gone", { cwd: "/w" })).rejects.toThrow(/unknown session/);
   });
 
+  it("reports supportsFork from agentCapabilities.sessionCapabilities.fork", async () => {
+    const withoutFork = setup([INIT]);
+    expect((await withoutFork.start()).supportsFork).toBe(false);
+
+    const withFork = setup([
+      {
+        expect: "initialize",
+        reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+      },
+    ]);
+    expect((await withFork.start()).supportsFork).toBe(true);
+  });
+
+  it("forks a stored session into a new sessionId and applies selections to the fork", async () => {
+    const t = setup([
+      {
+        expect: "initialize",
+        reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+      },
+      {
+        expect: "session/fork",
+        reply: {
+          sessionId: "fork-1",
+          models: { currentModelId: "m1", availableModels: [{ modelId: "m1" }] },
+          modes: { currentModeId: "auto" },
+        },
+      },
+      { expect: "session/set_model", reply: {} },
+      { expect: "session/set_config_option", reply: {} },
+    ]);
+    const p = await t.start();
+    const res = await p.forkSession("parent-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" });
+    const sent = t.recv("session/fork")[0].message.params;
+    expect(sent).toEqual({
+      sessionId: "parent-1",
+      cwd: "/w",
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: "sys" } } },
+    });
+    expect(res).toEqual({ sessionId: "fork-1", models: [{ modelId: "m1" }], currentModelId: "m2" });
+    expect(t.recv("session/set_model")[0].message.params).toEqual({ sessionId: "fork-1", modelId: "m2" });
+    expect(t.recv("session/set_config_option")[0].message.params).toEqual({
+      sessionId: "fork-1",
+      configId: "mode",
+      value: "default",
+    });
+  });
+
+  it("rejects when agy cannot fork the session or returns no sessionId", async () => {
+    const t = setup([
+      INIT,
+      { expect: "session/fork", error: { code: -32002, message: "session not found" } },
+      { expect: "session/fork", reply: {} },
+    ]);
+    const p = await t.start();
+    await expect(p.forkSession("gone", { cwd: "/w" })).rejects.toThrow(/session not found/);
+    await expect(p.forkSession("empty", { cwd: "/w" })).rejects.toThrow(/no sessionId/);
+  });
+
   it("startup_timeout", async () => {
     const t = setup([{ expect: "initialize" }], { startupTimeoutMs: 50 });
     await expect(AgyAcpProcess.start(t.opts)).rejects.toThrow(/did not start within/);

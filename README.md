@@ -55,6 +55,8 @@ The provider starts `agy acp --agent opencode` (one process per OpenCode session
 
 Attachments: images, audio, video and PDF files are sent to agy inline. agy advertises which of them it accepts at startup; an attachment agy does not accept, a URL attachment or another file type is replaced by a short text note. agy rejects malformed or oversized media; the provider reports this as an error and does not retry.
 
+Session forks and compaction: on agy >= 1.5.26, compaction, `ctx.session.generate`, and tip-forked OpenCode sessions use `session/fork` to inherit agy's structured history without checkpoint truncation (falling back to checkpoint replay on older agy versions or mid-conversation forks). Provider cache warming defaults to off (`settings.cache.warming = false`) because agy assigns each forked session a new Conversation ID that cannot warm the parent's prompt cache; explicit provider settings in OpenCode config still override this default.
+
 ### Authentication
 
 Pick a method when connecting the `google-agy-acp` provider:
