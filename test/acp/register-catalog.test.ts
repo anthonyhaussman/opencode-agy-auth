@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { AGY_ACP_PROVIDER_ID } from "../../src/acp/constants";
-import { applyModelRecord, DEFAULT_CONTEXT_LIMIT, ModelRegistry, registerCatalog } from "../../src/acp/register-catalog";
+import {
+  applyModelRecord,
+  applyProviderRecord,
+  DEFAULT_CONTEXT_LIMIT,
+  ModelRegistry,
+  registerCatalog,
+} from "../../src/acp/register-catalog";
 
 const A = [{ modelId: "m1", name: "Model One" }, { modelId: "m2" }];
 
@@ -212,6 +218,28 @@ describe("ModelRegistry", () => {
     expect(log.mock.calls[0]?.[0]).toBe("warn");
     expect(log.mock.calls[0]?.[1]).toContain("catalog reload");
     expect(log.mock.calls[0]?.[1]).toContain("reload boom");
+  });
+});
+
+describe("applyProviderRecord", () => {
+  it("defaults settings.cache.warming to false while preserving existing settings", () => {
+    const empty: any = {};
+    applyProviderRecord(empty, "aisdk:x");
+    expect(empty.settings).toEqual({ cache: { warming: false } });
+
+    const withOther: any = { settings: { timeout: 60_000, cache: { ttl: "5m" } } };
+    applyProviderRecord(withOther, "aisdk:x");
+    expect(withOther.settings).toEqual({ timeout: 60_000, cache: { ttl: "5m", warming: false } });
+  });
+
+  it("preserves an explicit settings.cache.warming override", () => {
+    const enabled: any = { settings: { cache: { warming: true } } };
+    applyProviderRecord(enabled, "aisdk:x");
+    expect(enabled.settings).toEqual({ cache: { warming: true } });
+
+    const custom: any = { settings: { cache: { warming: { interval: "3m" } } } };
+    applyProviderRecord(custom, "aisdk:x");
+    expect(custom.settings).toEqual({ cache: { warming: { interval: "3m" } } });
   });
 });
 

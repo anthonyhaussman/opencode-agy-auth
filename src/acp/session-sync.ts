@@ -10,6 +10,8 @@ import type { AcpContentBlock } from "./process";
 export interface SessionRecord {
   agySessionId: string;
   fingerprint: string;
+  /** Non-secret `method:identity` tag so side-call forks never cross credentials. */
+  authKey?: string;
   messageHashes: string[];
   interrupted: boolean;
   pendingTurn?: boolean;
@@ -521,4 +523,31 @@ export function decideSync(
     }
   }
   return { kind: "catch-up", blocks: historyBlocks(tail, maxBytes) };
+}
+
+function hasNonEmptyBlock(blocks: AcpContentBlock[]): boolean {
+  return blocks.some((b) => b.type !== "text" || b.text.trim() !== "");
+}
+
+/**
+ * Computes the delta prompt blocks to send after `session/fork` when `record`'s
+ * stored messages are an exact prefix of `prompt` (ignoring system messages).
+ * Returns `undefined` when forking would be unsafe or would leave nothing to send.
+ */
+export function decideForkDelta(
+  record: SessionRecord | undefined,
+  prompt: LanguageModelV3Prompt,
+  maxBytes: number = MAX_PROMPT_BYTES,
+): AcpContentBlock[] | undefined {
+  if (!record || record.interrupted || record.pendingTurn || record.messageHashes.length === 0) return undefined;
+  const msgs = prompt.filter((m) => m.role !== "system");
+  const hashes = record.messageHashes;
+  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return undefined;
+  const afterPrefix = msgs.slice(hashes.length);
+  let start = 0;
+  while (start < afterPrefix.length && afterPrefix[start]!.role === "assistant") start++;
+  const tail = afterPrefix.slice(start);
+  if (tail.length === 0) return undefined;
+  const blocks = tail.every((m) => m.role === "user") ? tail.flatMap(userBlocks) : historyBlocks(tail, maxBytes);
+  return hasNonEmptyBlock(blocks) ? blocks : undefined;
 }

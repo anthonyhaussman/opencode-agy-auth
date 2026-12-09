@@ -110,6 +110,17 @@ export function applyProviderRecord(p: any, pkg: string): void {
   p.activation = "auto";
   p.integrationID = AGY_ACP_PROVIDER_ID;
   p.description = "Google Antigravity models through the local agy CLI (Agent Client Protocol)";
+  // agy embeds a per-session Conversation ID at the top of the prompt, so throwaway-fork
+  // warming pings always miss Gemini's prompt cache and burn cold input tokens. Default
+  // warming off while letting explicit provider/user settings override it.
+  const cache = p.settings?.cache;
+  p.settings = {
+    ...p.settings,
+    cache: {
+      ...cache,
+      ...(cache?.warming === undefined ? { warming: false } : {}),
+    },
+  };
 }
 
 /**

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgyProbe, ExecFn } from "../../src/acp/binary";
-import { AGY_ACP_PROVIDER_ID, MIN_AGY_VERSION } from "../../src/acp/constants";
+import { AGY_ACP_PROVIDER_ID, FORK_HEADER, MIN_AGY_VERSION } from "../../src/acp/constants";
 import { AgyAcpLanguageModel } from "../../src/acp/language-model";
 import { registerAgyAcpProvider, type AgyAcpRegistration } from "../../src/acp/register";
 import { AGY_ACP_AUTH_METHODS, buildAuthMethods } from "../../src/acp/register-auth";
@@ -2223,5 +2223,79 @@ describe("registerAgyAcpProvider: events and per-session cwd", () => {
     expect(await reg.deps.resolveCwd!("ses-1")).toBe(customDir);
     expect(resolveCwd).toHaveBeenCalledWith("ses-1");
     expect(ctx.session.get).not.toHaveBeenCalled();
+  });
+
+  it("stamps FORK_HEADER on primary model.request for forked sessions, caches lookups, and ignores side calls or errors", async () => {
+    const { ctx, rec } = fakeCtx();
+    const sessions: Record<string, any> = {
+      "ses-child": { location: { directory: "/work/child" }, fork: { sessionID: "ses-parent" } },
+      "ses-plain": { location: { directory: "/work/plain" } },
+      "ses-self": { fork: { sessionID: "ses-self" } },
+    };
+    const sessionGet = vi.fn(async ({ sessionID }: { sessionID: string }) => {
+      if (sessionID === "ses-err") throw new Error("boom");
+      return sessions[sessionID];
+    });
+    ctx.session.get = sessionGet;
+    const reg = await register(ctx);
+    const handler = rec.hook("model.request");
+
+    // Primary forked session gets FORK_HEADER and caches both fork and cwd.
+    const ev1: any = { sessionID: "ses-child", kind: "primary", baseURL: "", headers: {} };
+    await handler(ev1);
+    expect(ev1.headers[FORK_HEADER]).toBe("ses-parent");
+    expect(await reg.deps.resolveCwd!("ses-child")).toBe("/work/child");
+    expect(sessionGet).toHaveBeenCalledTimes(1);
+
+    // Second turn uses the cached fork source without querying ctx.session.get again.
+    const ev2: any = { sessionID: "ses-child", kind: "primary", baseURL: "", headers: {} };
+    await handler(ev2);
+    expect(ev2.headers[FORK_HEADER]).toBe("ses-parent");
+    expect(sessionGet).toHaveBeenCalledTimes(1);
+
+    // Side calls never stamp FORK_HEADER or query ctx.session.get.
+    const evSide: any = { sessionID: "ses-other", kind: "compaction", baseURL: "", headers: {} };
+    await handler(evSide);
+    expect(evSide.headers[FORK_HEADER]).toBeUndefined();
+    expect(sessionGet).toHaveBeenCalledTimes(1);
+
+    // Non-forked session caches negative lookup.
+    const evPlain1: any = { sessionID: "ses-plain", kind: "primary", baseURL: "", headers: {} };
+    const evPlain2: any = { sessionID: "ses-plain", kind: "primary", baseURL: "", headers: {} };
+    await handler(evPlain1);
+    await handler(evPlain2);
+    expect(evPlain1.headers[FORK_HEADER]).toBeUndefined();
+    expect(sessionGet).toHaveBeenCalledTimes(2);
+
+    // Self-reference and throwing session.get never stamp FORK_HEADER or throw.
+    const evSelf: any = { sessionID: "ses-self", kind: "primary", baseURL: "", headers: {} };
+    const evErr: any = { sessionID: "ses-err", kind: "primary", baseURL: "", headers: {} };
+    await handler(evSelf);
+    await handler(evErr);
+    expect(evSelf.headers[FORK_HEADER]).toBeUndefined();
+    expect(evErr.headers[FORK_HEADER]).toBeUndefined();
+  });
+
+  it("clears cached fork metadata on session.deleted", async () => {
+    const { ctx, rec } = fakeCtx();
+    const events = createEventStream();
+    ctx.event = { subscribe: events.subscribe };
+    const sessionGet = vi.fn(async () => ({ fork: { sessionID: "ses-parent" } }));
+    ctx.session.get = sessionGet;
+    await register(ctx);
+    const handler = rec.hook("model.request");
+
+    const ev1: any = { sessionID: "ses-child", kind: "primary", baseURL: "", headers: {} };
+    await handler(ev1);
+    expect(ev1.headers[FORK_HEADER]).toBe("ses-parent");
+    expect(sessionGet).toHaveBeenCalledTimes(1);
+
+    events.push({ type: "session.deleted", data: { sessionID: "ses-child" } });
+    await vi.waitFor(async () => {
+      sessionGet.mockResolvedValueOnce({});
+      const probeEv: any = { sessionID: "ses-child", kind: "primary", baseURL: "", headers: {} };
+      await handler(probeEv);
+      expect(probeEv.headers[FORK_HEADER]).toBeUndefined();
+    });
   });
 });

@@ -131,6 +131,8 @@ export interface LiveSessionConfig {
   auth: AgyAuth;
   /** agy session id stored for this OpenCode session; resumed instead of opening a new one when set. */
   resumeId?: string;
+  /** agy session id of a parent session to fork via `session/fork` when supported. */
+  forkFromId?: string;
 }
 
 function definedOnly<T extends object>(o: T | undefined): Partial<T> {
@@ -154,6 +156,8 @@ export class LiveSession implements PoolEntry {
   record?: SessionRecord;
   /** True while the current agy session was resumed from the store (it already holds the history). */
   resumed = false;
+  /** True while the current agy session was created via `session/fork` (it already holds the parent's history). */
+  forked = false;
   turnSeq = 0;
   readonly callOrder: string[] = [];
   private deferredBlocks: AcpContentBlock[] = [];
@@ -217,7 +221,11 @@ export class LiveSession implements PoolEntry {
         ...(deps.controlTimeoutMs === undefined ? {} : { controlTimeoutMs: deps.controlTimeoutMs }),
       });
       live = new LiveSession(proc, bridge, pending, config, deps.log, deps.onContextLimit, deps.now);
-      const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
+      const models = config.resumeId
+        ? await live.resumeOrOpen(config.resumeId)
+        : config.forkFromId
+          ? await live.forkOrOpen(config.forkFromId)
+          : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
       if (config.tools.length > 0 && bridge) {
@@ -262,6 +270,7 @@ export class LiveSession implements PoolEntry {
     this.currentModelId = undefined;
     this.record = undefined;
     this.resumed = false;
+    this.forked = false;
     this.lastContextUsed = 0;
     this.lastContextAt = 0;
     if (prev) await this.proc.closeSession(prev);
@@ -339,6 +348,27 @@ export class LiveSession implements PoolEntry {
       if (this.dead) throw error;
       const detail = error instanceof Error ? error.message : String(error);
       this.log("warn", `agy session/resume failed, opening a new session: ${detail}`);
+      return this.openSession();
+    }
+  }
+
+  /**
+   * Forks a persisted agy session into a fresh session UUID that inherits its structured history.
+   * Falls back to a new session when agy does not advertise `session/fork` or rejects the fork.
+   */
+  async forkOrOpen(sourceSessionId: string): Promise<AcpModelInfo[]> {
+    await this.closeSession();
+    if (!this.proc.supportsFork) return this.openSession();
+    try {
+      const res = await this.proc.forkSession(sourceSessionId, this.config.session);
+      this.agySessionId = res.sessionId;
+      this.currentModelId = res.currentModelId ?? this.config.session.modelId;
+      this.forked = true;
+      return res.models;
+    } catch (error) {
+      if (this.dead || this.proc.connectionClosed) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      this.log("warn", `agy session/fork failed, opening a new session: ${detail}`);
       return this.openSession();
     }
   }

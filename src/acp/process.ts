@@ -84,6 +84,12 @@ export interface AcpInitializeResult {
   agentCapabilities?: {
     loadSession?: boolean;
     promptCapabilities?: AcpPromptCapabilities;
+    sessionCapabilities?: {
+      fork?: Record<string, unknown>;
+      resume?: Record<string, unknown>;
+      close?: Record<string, unknown>;
+      [key: string]: unknown;
+    };
     [key: string]: unknown;
   };
   authMethods?: Array<{ id: string; name?: string }>;
@@ -349,6 +355,10 @@ export class AgyAcpProcess {
     return this.conn.isClosed;
   }
 
+  get supportsFork(): boolean {
+    return this.initializeResult.agentCapabilities?.sessionCapabilities?.fork != null;
+  }
+
   touch(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.hasExited || this.disposePromise) return;
@@ -383,6 +393,22 @@ export class AgyAcpProcess {
   async resumeSession(sessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
     const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) }, this.controlTimeoutMs);
     return this.applySelections(sessionId, res ?? {}, p);
+  }
+
+  /**
+   * Forks a persisted agy session into a new session UUID that starts with a copy of its
+   * structured history. Rejects when agy does not know the source session or returns no id.
+   */
+  async forkSession(sourceSessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
+    const res = await this.rpc<any>(
+      "session/fork",
+      { sessionId: sourceSessionId, ...sessionParams(p) },
+      this.controlTimeoutMs,
+    );
+    if (typeof res?.sessionId !== "string" || res.sessionId.length === 0) {
+      throw new Error("agy session/fork returned no sessionId");
+    }
+    return this.applySelections(res.sessionId, res, p);
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {

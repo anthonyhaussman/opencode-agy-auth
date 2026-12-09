@@ -4,6 +4,7 @@ import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
 import {
   AGY_ACP_PROVIDER_ID,
   AGY_TOOL_TIMEOUT_ENV,
+  FORK_HEADER,
   KIND_HEADER,
   MODELS_STARTUP_WAIT_MS,
   SESSION_HEADER,
@@ -118,7 +119,32 @@ export async function registerAgyAcpProvider(
   let lastIntegrationAgyPath: string | undefined;
   const installers = new Map<string, () => Promise<void>>();
   const sessionCwds = new Map<string, string>();
+  const sessionForks = new Map<string, string | null>();
   let cwdEpoch = 0;
+
+  const resolveForkSource = async (sessionID: string): Promise<string | undefined> => {
+    const cached = sessionForks.get(sessionID);
+    if (cached !== undefined) return cached ?? undefined;
+    if (typeof ctx.session?.get !== "function") return undefined;
+    const epoch = cwdEpoch;
+    try {
+      const info = await ctx.session.get({ sessionID });
+      if (disposed || epoch !== cwdEpoch) return sessionForks.get(sessionID) ?? undefined;
+      const dir = info?.location?.directory;
+      if (typeof dir === "string" && dir.length > 0 && !sessionCwds.has(sessionID)) {
+        sessionCwds.set(sessionID, dir);
+      }
+      const parentID = info?.fork?.sessionID;
+      if (typeof parentID === "string" && parentID.length > 0 && parentID !== sessionID) {
+        sessionForks.set(sessionID, parentID);
+        return parentID;
+      }
+      if (info !== undefined) sessionForks.set(sessionID, null);
+    } catch {
+      // Fork lookup is best-effort; fall back to normal session creation.
+    }
+    return undefined;
+  };
 
   const resolvedIntegrationAgyPath = (): string | undefined =>
     probe?.status === "ready" ? normalizeAgyPath(probe.path) : undefined;
@@ -307,6 +333,7 @@ export async function registerAgyAcpProvider(
       log("warn", `agy-acp: pool dispose failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     sessionCwds.clear();
+    sessionForks.clear();
     cwdEpoch++;
   };
 
@@ -374,11 +401,15 @@ export async function registerAgyAcpProvider(
     track(
       await ctx.session.hook(
         "model.request",
-        (ev) => {
+        async (ev) => {
           if (!ev || !belongsToProvider(ev)) return;
           ev.headers = ev.headers ?? {};
           ev.headers[SESSION_HEADER] = ev.sessionID;
           ev.headers[KIND_HEADER] = ev.kind;
+          if (ev.kind === "primary" && ev.sessionID) {
+            const sourceID = await resolveForkSource(ev.sessionID);
+            if (sourceID) ev.headers[FORK_HEADER] = sourceID;
+          }
         },
         { providerID: AGY_ACP_PROVIDER_ID },
       ),
@@ -426,6 +457,7 @@ export async function registerAgyAcpProvider(
                 const sessionID = ev.data?.sessionID;
                 if (typeof sessionID === "string" && sessionID.length > 0) {
                   sessionCwds.delete(sessionID);
+                  sessionForks.delete(sessionID);
                   cwdEpoch++;
                   try {
                     await deps.pool.release(sessionID);

@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { MAX_PROMPT_BYTES } from "../../src/acp/constants";
 import {
   SessionStore,
+  decideForkDelta,
   decideSync,
   fingerprintOf,
   hashMessage,
@@ -770,5 +771,56 @@ describe("SessionStore", () => {
 
   it("uses default path", () => {
     expect(new SessionStore().filePath.endsWith("sessions.json")).toBe(true);
+  });
+});
+
+describe("decideForkDelta", () => {
+  const hist = [user("q1"), asst("a1"), user("q2")];
+
+  it("rejects missing, empty, interrupted, or pendingTurn records", () => {
+    const prompt: LanguageModelV3Prompt = [sys, ...hist, asst("a2"), user("summarize")];
+    expect(decideForkDelta(undefined, prompt)).toBeUndefined();
+    expect(decideForkDelta(rec([]), prompt)).toBeUndefined();
+    expect(decideForkDelta(rec(hist, { interrupted: true }), prompt)).toBeUndefined();
+    expect(decideForkDelta(rec(hist, { pendingTurn: true }), prompt)).toBeUndefined();
+  });
+
+  it("rejects mid-conversation forks and mutated prefixes", () => {
+    // Mid-conversation fork (prompt shorter than stored history)
+    expect(decideForkDelta(rec(hist), [sys, user("q1"), asst("a1"), user("branch")])).toBeUndefined();
+    expect(decideForkDelta(rec(hist), [sys, user("q1"), user("branch")])).toBeUndefined();
+    // Mutated earlier message (e.g. compressed/pruned history)
+    expect(
+      decideForkDelta(rec(hist), [sys, user("q1-edited"), asst("a1"), user("q2"), asst("a2"), user("summarize")]),
+    ).toBeUndefined();
+  });
+
+  it("rejects when there is no non-empty delta after the prefix", () => {
+    expect(decideForkDelta(rec(hist), [sys, ...hist])).toBeUndefined();
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2")])).toBeUndefined();
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2"), user("   ")])).toBeUndefined();
+  });
+
+  it("returns only trailing user blocks when record is an exact prefix", () => {
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2"), user("summarize")])).toEqual([
+      { type: "text", text: "summarize" },
+    ]);
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2"), user("part1"), user("part2")])).toEqual([
+      { type: "text", text: "part1" },
+      { type: "text", text: "part2" },
+    ]);
+  });
+
+  it("packs non-user tail turns as a bounded checkpoint plus trailing user message", () => {
+    const delta = decideForkDelta(
+      rec([user("q1")]),
+      [sys, user("q1"), asst("a1"), user("q2"), asst("a2"), user("summarize")],
+      2_000,
+    );
+    expect(delta).toHaveLength(2);
+    expect(delta![0]).toMatchObject({ type: "text" });
+    expect((delta![0] as { text: string }).text).toContain("q2");
+    expect((delta![0] as { text: string }).text).not.toContain("q1");
+    expect(delta![1]).toEqual({ type: "text", text: "summarize" });
   });
 });

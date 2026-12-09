@@ -2,10 +2,10 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { afterAll, describe, expect, it } from "vitest";
-import { AGY_ACP_PROVIDER_ID } from "../../src/acp/constants";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { AGY_ACP_PROVIDER_ID, FORK_HEADER, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "../../src/acp/constants";
 import { registerAgyAcpProvider, type AgyAcpRegistration } from "../../src/acp/register";
-import { AgyProcessPool } from "../../src/acp/process";
+import { AgyAcpProcess, AgyProcessPool } from "../../src/acp/process";
 import { SessionStore } from "../../src/acp/session-sync";
 
 /**
@@ -51,7 +51,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
     if (work) rmSync(work, { recursive: true, force: true });
   });
 
-  async function modelFor() {
+  async function setupModel() {
     let sdkHandler: ((ev: any) => unknown) | undefined;
     const ctx: any = {
       provider: { transform: () => undefined },
@@ -70,26 +70,31 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       },
       location: { directory: work },
     };
-    const reg = await registerAgyAcpProvider(ctx, {
-      pool: new AgyProcessPool(),
-      store: new SessionStore(path.join(work, `sessions-${regs.length}.json`)),
-      cwd: work,
-    });
+    const pool = new AgyProcessPool();
+    const store = new SessionStore(path.join(work, `sessions-${regs.length}.json`));
+    const reg = await registerAgyAcpProvider(ctx, { pool, store, cwd: work });
     regs.push(reg);
     await reg.ready;
     const ev: any = { model: { id: MODEL, providerID: AGY_ACP_PROVIDER_ID }, options: {} };
     await sdkHandler!(ev);
     const model = ev.sdk.languageModel(MODEL);
-    const call = (session: string, prompt: LanguageModelV3CallOptions["prompt"], tools?: any[]) =>
+    const call = (
+      session: string,
+      prompt: LanguageModelV3CallOptions["prompt"],
+      tools?: any[],
+      extraHeaders?: Record<string, string>,
+    ) =>
       model
         .doStream({
           prompt,
           tools,
-          headers: { "x-opencode-session-id": session },
+          headers: { [SESSION_HEADER]: session, ...extraHeaders },
         } as LanguageModelV3CallOptions)
         .then((r: any) => collect(r.stream));
-    return call;
+    return { call, pool, store };
   }
+
+  const modelFor = async () => (await setupModel()).call;
 
   const user = (text: string): LanguageModelV3CallOptions["prompt"][number] => ({
     role: "user",
@@ -146,5 +151,79 @@ describe.skipIf(!LIVE)("live agy acp", () => {
     );
     expect(succeeded).toEqual([]);
     expect(existsSync(path.join(work, "should-not-exist.txt"))).toBe(false);
+  });
+
+  it("forks a session for OpenCode forks and compaction side calls", { timeout: 240_000 }, async () => {
+    const forkSpy = vi.spyOn(AgyAcpProcess.prototype, "forkSession");
+    const promptSpy = vi.spyOn(AgyAcpProcess.prototype, "prompt");
+    try {
+      const { call, pool, store } = await setupModel();
+      const token = "orchid-7731";
+      const parentPrompt = [user(`Remember the exact code ${token} and reply only with the word stored.`)];
+      const parentParts = await call("live-fork-parent", parentPrompt);
+      const parentText = textOf(parentParts).trim();
+      expect(parentText.length).toBeGreaterThan(0);
+      expect(finishOf(parentParts).finishReason.unified).toBe("stop");
+
+      const parentLive = pool.get("live-fork-parent");
+      const parentRecord = await store.get("live-fork-parent");
+      expect(parentLive?.proc.supportsFork, "live agy must advertise session/fork").toBe(true);
+      expect(parentRecord?.agySessionId).toBeTruthy();
+
+      const history: LanguageModelV3CallOptions["prompt"] = [
+        ...parentPrompt,
+        { role: "assistant", content: [{ type: "text", text: parentText }] },
+      ];
+
+      // 1. OpenCode tip-fork on primary opencode agent.
+      const childParts = await call(
+        "live-fork-child",
+        [...history, user("What exact code did I ask you to remember? Reply with only the code.")],
+        undefined,
+        { [FORK_HEADER]: "live-fork-parent" },
+      );
+      expect(textOf(childParts)).toContain(token);
+      expect(finishOf(childParts).finishReason.unified).toBe("stop");
+      expect(forkSpy).toHaveBeenCalledTimes(1);
+      expect(forkSpy.mock.calls[0]?.[0]).toBe(parentRecord!.agySessionId);
+
+      const childLive = pool.get("live-fork-child");
+      const childRecord = await store.get("live-fork-child");
+      expect(childLive?.forked).toBe(true);
+      expect(childRecord?.agySessionId).toBeTruthy();
+      expect(childRecord?.agySessionId).not.toBe(parentRecord!.agySessionId);
+
+      const childPromptCall = promptSpy.mock.calls.find(([sid]) => sid === childRecord!.agySessionId);
+      expect(childPromptCall).toBeDefined();
+      expect(JSON.stringify(childPromptCall![1])).not.toContain(token);
+
+      // 2. Compaction side call forks cross-process on opencode-side and closes its throwaway fork.
+      const compactParts = await call(
+        "live-fork-parent",
+        [...history, user("Summarize the exact code mentioned earlier in one short sentence.")],
+        undefined,
+        { [KIND_HEADER]: "compaction" },
+      );
+      expect(textOf(compactParts)).toContain(token);
+      expect(finishOf(compactParts).finishReason.unified).toBe("stop");
+      expect(forkSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      for (const sideCall of forkSpy.mock.calls.slice(1)) {
+        expect(sideCall[0]).toBe(parentRecord!.agySessionId);
+      }
+
+      const lastSideFork = await forkSpy.mock.results[forkSpy.mock.results.length - 1]!.value;
+      expect(lastSideFork.sessionId).toBeTruthy();
+      expect(lastSideFork.sessionId).not.toBe(parentRecord!.agySessionId);
+
+      const sidePromptCall = promptSpy.mock.calls.find(([sid]) => sid === lastSideFork.sessionId);
+      expect(sidePromptCall).toBeDefined();
+      expect(JSON.stringify(sidePromptCall![1])).not.toContain(token);
+
+      expect(pool.get(SIDE_POOL_KEY)?.agySessionId).toBeUndefined();
+      expect(await store.get("live-fork-parent")).toEqual(parentRecord);
+    } finally {
+      forkSpy.mockRestore();
+      promptSpy.mockRestore();
+    }
   });
 });
