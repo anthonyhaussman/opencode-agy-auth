@@ -17,6 +17,14 @@ export const BRIDGE_CONNECT_TIMEOUT_MS = 10_000;
 export const CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 export const MCP_HARD_TIMEOUT_MS = 180_000;
 export const MCP_SOFT_TIMEOUT_MS = 170_000;
+/** Env fallback for the bridge soft timeout (ms); the `toolTimeout` provider option wins. */
+export const AGY_TOOL_TIMEOUT_ENV = "OPENCODE_AGY_TOOL_TIMEOUT_MS";
+export const MIN_TOOL_TIMEOUT_MS = 1_000;
+/**
+ * agy's 180 s MCP limit has no config key (no `timeout`/`callToolTimeout` field is honoured),
+ * so the soft timeout can only be lowered.
+ */
+export const MAX_SOFT_TIMEOUT_MS = MCP_SOFT_TIMEOUT_MS;
 /**
  * Conservative UTF-8 byte ceiling for a single `session/prompt` payload.
  * agy tail-truncates UserInput steps past 64,000 estimated tokens (~192,000 bytes
