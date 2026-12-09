@@ -182,16 +182,25 @@ async function runToolCall(sessionId, toolCall) {
   return false;
 }
 
+async function runRound(sessionId, round) {
+  for (const n of round.notify ?? []) send({ jsonrpc: "2.0", method: n.method, params: n.params });
+  let cancelled = false;
+  if (round.callMcp) cancelled = await runCallMcps(sessionId, [round.callMcp]);
+  if (!cancelled && round.callMcps) cancelled = await runCallMcps(sessionId, round.callMcps);
+  if (!cancelled && round.toolCall) cancelled = await runToolCall(sessionId, round.toolCall);
+  if (!cancelled) for (const n of round.notifyAfter ?? []) send({ jsonrpc: "2.0", method: n.method, params: n.params });
+  return cancelled;
+}
+
 async function runStep(step, message) {
   const sessionId = message.params?.sessionId;
   if (step.delayMs) await sleep(step.delayMs);
   if (step.stderr) process.stderr.write(step.stderr);
-  for (const n of step.notify ?? []) send({ jsonrpc: "2.0", method: n.method, params: n.params });
-  let cancelled = false;
-  if (step.callMcp) cancelled = await runCallMcps(sessionId, [step.callMcp]);
-  if (!cancelled && step.callMcps) cancelled = await runCallMcps(sessionId, step.callMcps);
-  if (!cancelled && step.toolCall) cancelled = await runToolCall(sessionId, step.toolCall);
-  if (!cancelled) for (const n of step.notifyAfter ?? []) send({ jsonrpc: "2.0", method: n.method, params: n.params });
+  let cancelled = await runRound(sessionId, step);
+  for (const round of step.rounds ?? []) {
+    if (cancelled) break;
+    cancelled = await runRound(sessionId, round);
+  }
   if (!cancelled && step.afterDelayMs) await sleep(step.afterDelayMs);
   if (!cancelled && step.waitCancel) await nextMatching("session/cancel");
   if (message.id !== undefined) {

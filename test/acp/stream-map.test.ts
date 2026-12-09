@@ -412,32 +412,42 @@ describe("mapUsage", () => {
     expect(u.inputTokens).toEqual({ total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined });
     expect(u.outputTokens).toEqual({ total: undefined, text: undefined, reasoning: undefined });
   });
-  it("maps agy usage", () => {
+  it("maps agy usage where inputTokens is non-cached and total sums input buckets", () => {
     const u = mapUsage({
       inputTokens: 9493,
       outputTokens: 1162,
       thoughtTokens: 837,
       cachedReadTokens: 100,
-      totalTokens: 10655,
+      totalTokens: 10755,
     });
-    expect(u.inputTokens.total).toBe(9493);
-    expect(u.inputTokens.cacheRead).toBe(100);
-    expect(u.inputTokens.noCache).toBe(9393);
-    expect(u.inputTokens.cacheWrite).toBeUndefined();
+    expect(u.inputTokens).toEqual({
+      total: 9593,
+      noCache: 9493,
+      cacheRead: 100,
+      cacheWrite: undefined,
+    });
     expect(u.outputTokens).toEqual({ total: 1162, reasoning: 837, text: 325 });
   });
-  it("leaves text undefined without thought tokens", () => {
-    expect(mapUsage({ outputTokens: 5 }).outputTokens).toEqual({ total: 5, text: undefined, reasoning: undefined });
-  });
-  it("clamps negative noCache and text token counts to zero", () => {
+  it("preserves non-cached inputTokens even when cachedReadTokens exceeds inputTokens", () => {
     const u = mapUsage({
       inputTokens: 100,
-      cachedReadTokens: 80,
+      cachedReadTokens: 800,
       cachedWriteTokens: 50,
       outputTokens: 20,
       thoughtTokens: 35,
     });
-    expect(u.inputTokens).toEqual({ total: 100, noCache: 0, cacheRead: 80, cacheWrite: 50 });
+    expect(u.inputTokens).toEqual({ total: 950, noCache: 100, cacheRead: 800, cacheWrite: 50 });
     expect(u.outputTokens).toEqual({ total: 20, text: 0, reasoning: 35 });
+  });
+  it("computes inputTokens.total when only cache buckets are set", () => {
+    expect(mapUsage({ cachedReadTokens: 250 }).inputTokens).toEqual({
+      total: 250,
+      noCache: undefined,
+      cacheRead: 250,
+      cacheWrite: undefined,
+    });
+  });
+  it("leaves text undefined without thought tokens", () => {
+    expect(mapUsage({ outputTokens: 5 }).outputTokens).toEqual({ total: 5, text: undefined, reasoning: undefined });
   });
 });

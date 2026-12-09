@@ -553,7 +553,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       out.emit({
         type: "finish",
         finishReason: last ? mapStopReason(last.stopReason) : STOP,
-        usage: last ? mapUsage(last.usage) : ZERO_USAGE,
+        usage: last && resumedTurn ? live.reconcileTurnUsage(resumedTurn, last.usage) : ZERO_USAGE,
       });
       return;
     }
@@ -600,7 +600,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     out.emit({
       type: "finish",
       finishReason: mapStopReason(driven.result.stopReason),
-      usage: mapUsage(driven.result.usage),
+      usage: live.reconcileTurnUsage(turn, driven.result.usage),
     });
   }
 
@@ -623,8 +623,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (outcome.kind === "tool-calls") {
       turn.answered = false;
       await this.writeRecord(live, o, true);
-      // agy reports prompt usage only at the end of the turn; usage_update gives the context in use so far.
-      const usage = mapUsage(turn.contextUsed !== undefined ? { inputTokens: turn.contextUsed } : undefined);
+      // agy reports cumulative PromptResult.usage only at turn end; attribute each LLM round's
+      // usage_update once and reconcile the residual when the turn settles.
+      const usage = live.takeStepUsage(turn);
       out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
       return { kind: "tool-calls" };
     }
@@ -669,6 +670,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       out.error(new AgyAcpError("rate_limited", `agy reported ${detail} ${hint}`));
       return { kind: "ended" };
     }
+    live.recordContextUsed(turn.contextUsed);
     return { kind: "settled", result: turn.settled!.result! };
   }
 

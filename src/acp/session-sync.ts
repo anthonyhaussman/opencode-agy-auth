@@ -115,17 +115,20 @@ export function hashMessage(m: LanguageModelV3Message): string {
   return sha256(canonicalJson({ role: m.role, content: m.content }));
 }
 
+function sortTools(tools: BridgeToolDef[]): BridgeToolDef[] {
+  return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 export function fingerprintOf(
   system: string,
   tools: BridgeToolDef[],
   auth: { method: string; identity: string },
   cwd?: string,
 ): string {
-  const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return sha256(
     canonicalJson({
       system,
-      tools: sorted,
+      tools: sortTools(tools),
       authMethod: auth.method,
       authIdentity: auth.identity,
       cwd,
@@ -135,7 +138,7 @@ export function fingerprintOf(
 
 export function renderToolIndex(tools: BridgeToolDef[]): string {
   if (tools.length === 0) return "";
-  const lines = tools.map((t) => {
+  const lines = sortTools(tools).map((t) => {
     const first = (t.description ?? "").split("\n")[0]?.trim() ?? "";
     const sig = toolSignature(t);
     return first ? `- ${sig}: ${first}` : `- ${sig}`;

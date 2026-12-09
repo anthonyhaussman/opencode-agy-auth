@@ -474,3 +474,12 @@ Date: 2026-12-09. OpenCode 2.5.0.
 - Problem: agy auto-allows built-in `read_file` inside the workspace without a `session/request_permission`, so the plugin could not gate it and OpenCode rules such as `read *.env -> ask` never applied.
 - Spike: a workspace plugin agent with `tools: []` and `enable_mcp_tools: true` lists only `manage_task` (plus `call_mcp_tool` once the bridge connects); omitting `tools` falls back to agy's default set.
 - Change: the `opencode` agent ships `tools: []` (agy plugin `opencode-bridge` `1.2.0`), `read_file` left `ALLOWED_BUILTINS`, and `permission.ts` rejects every non-bridge request, including OpenCode tool-output files. The model reads with the OpenCode `read` tool through `call_mcp_tool`, so `permission.read` and `external_directory` apply. Tool signatures come from the tool index, not from the schema cache files.
+
+## Usage accounting and cache-hit invariants (agy 1.5.27)
+
+Audited across 233 live `session/prompt` turns in `AGY_ACP_DEBUG=1` logs (`gemini-4-neon-xhigh`, `gemini-4-neon-low`, `gemini-4-hydrogen-low`):
+
+- `PromptResult.usage.inputTokens` is non-cached input only: `totalTokens === inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens` held with zero difference on 233/233 turns (`outputTokens` includes `thoughtTokens`). `mapUsage` in `src/acp/stream-map.ts` therefore maps `inputTokens` directly to `noCache` and sums `inputTokens + cachedReadTokens + cachedWriteTokens` for `inputTokens.total`.
+- `PromptResult.usage` is cumulative over every internal LLM round inside the ACP turn: `sum(usage_update.used) === totalTokens` held with zero difference on 233/233 turns.
+- Parallel MCP tool calls from one LLM round are dispatched sequentially without emitting a new `usage_update` between siblings.
+- `LiveSession` (`src/acp/live-session.ts`) tracks `lastContextUsed` with a 5-minute TTL (`PROMPT_CACHE_TTL_MS`), consumes each positive `usage_update.used` once on the first `tool-calls` pause of a round (`cacheRead = min(prevUsed, used)`, `inputTokens = used - cacheRead`), emits empty usage for sibling calls in the same batch, and emits only the clamped residual (`max(0, real - emitted)`) at turn settle so per-step totals sum to `PromptResult.usage` and the final `finish` message stays at ~1x live context instead of triggering premature OpenCode auto-compaction.

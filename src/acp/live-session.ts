@@ -1,5 +1,11 @@
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { AGY_SIDE_SPAWN_ARGS, BRIDGE_CONNECT_TIMEOUT_MS, CANCELLED_TEXT, MCP_SOFT_TIMEOUT_MS } from "./constants";
+import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
+import {
+  AGY_SIDE_SPAWN_ARGS,
+  BRIDGE_CONNECT_TIMEOUT_MS,
+  CANCELLED_TEXT,
+  MCP_SOFT_TIMEOUT_MS,
+  PROMPT_CACHE_TTL_MS,
+} from "./constants";
 import { AgyAcpError, BRIDGE_NOT_CONNECTED_TEXT, classifyAgyError } from "./errors";
 import { McpBridge, PendingTools, type BridgeToolDef } from "./mcp-bridge";
 import { decidePermission } from "./permission";
@@ -12,6 +18,7 @@ import {
   type AcpPermissionResponse,
   type AcpSessionUpdate,
   type AcpToolCall,
+  type AcpUsage,
   type AgyAuthMethod,
   type AgyProcessPool,
   type NewSessionParams,
@@ -19,7 +26,7 @@ import {
   type PromptResult,
 } from "./process";
 import type { SessionRecord, SessionStore } from "./session-sync";
-import { StreamMapper, classifyToolCall } from "./stream-map";
+import { StreamMapper, classifyToolCall, mapUsage } from "./stream-map";
 
 /** One resolved credential for a call. `identity` is non-secret (never the raw key). */
 export interface AgyAuth {
@@ -55,6 +62,8 @@ export interface AgyAcpDeps {
   idleTimeoutMs?: number;
   /** agy RPC control timeout (tests); defaults to RPC_CONTROL_TIMEOUT_MS. */
   controlTimeoutMs?: number;
+  /** Clock function (tests); defaults to Date.now. */
+  now?: () => number;
 }
 
 export type TurnEvent =
@@ -91,6 +100,12 @@ export class LiveTurn {
   hasDeferred = false;
   /** Latest context use agy reported through `usage_update` (tokens). */
   contextUsed?: number;
+  /** Unemitted positive `usage_update.used` awaiting the next `tool-calls` step. */
+  pendingStepUsed?: number;
+  /** Cumulative non-cached input tokens emitted across `tool-calls` steps in this turn. */
+  emittedInput = 0;
+  /** Cumulative cached-read tokens emitted across `tool-calls` steps in this turn. */
+  emittedCacheRead = 0;
 
   constructor(idPrefix = "") {
     this.mapper = new StreamMapper(idPrefix);
@@ -144,6 +159,8 @@ export class LiveSession implements PoolEntry {
   private deferredBlocks: AcpContentBlock[] = [];
   private readonly toolCalls = new Map<string, AcpToolCall>();
   private readonly deadListeners: Array<() => void> = [];
+  private lastContextUsed = 0;
+  private lastContextAt = 0;
 
   private constructor(
     readonly proc: AgyAcpProcess,
@@ -152,6 +169,7 @@ export class LiveSession implements PoolEntry {
     readonly config: LiveSessionConfig,
     private readonly log: AgyAcpDeps["log"],
     private readonly onContextLimit?: (modelId: string, size: number) => void,
+    private readonly now: () => number = Date.now,
   ) {
     // Any exit (idle kill, crash, dispose) frees the bridge and fails pending calls.
     void proc.exited.then(() => {
@@ -198,7 +216,7 @@ export class LiveSession implements PoolEntry {
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
         ...(deps.controlTimeoutMs === undefined ? {} : { controlTimeoutMs: deps.controlTimeoutMs }),
       });
-      live = new LiveSession(proc, bridge, pending, config, deps.log, deps.onContextLimit);
+      live = new LiveSession(proc, bridge, pending, config, deps.log, deps.onContextLimit, deps.now);
       const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
@@ -244,7 +262,57 @@ export class LiveSession implements PoolEntry {
     this.currentModelId = undefined;
     this.record = undefined;
     this.resumed = false;
+    this.lastContextUsed = 0;
+    this.lastContextAt = 0;
     if (prev) await this.proc.closeSession(prev);
+  }
+
+  /** Records the latest positive context size so the next step/turn knows the cacheable prefix. */
+  recordContextUsed(used: number | undefined): void {
+    if (typeof used !== "number" || !Number.isFinite(used) || used <= 0) return;
+    this.lastContextUsed = used;
+    this.lastContextAt = this.now();
+  }
+
+  /**
+   * Consumes the unemitted `usage_update.used` for a `tool-calls` pause.
+   * Subsequent calls in the same parallel batch (no new `usage_update`) emit empty usage.
+   */
+  takeStepUsage(turn: LiveTurn): LanguageModelV3Usage {
+    const used = turn.pendingStepUsed;
+    if (used === undefined) return mapUsage(undefined);
+    turn.pendingStepUsed = undefined;
+    const now = this.now();
+    const prevUsed =
+      this.lastContextUsed > 0 && now - this.lastContextAt <= PROMPT_CACHE_TTL_MS ? this.lastContextUsed : 0;
+    const cacheRead = Math.min(prevUsed, used);
+    const inputTokens = used - cacheRead;
+    turn.emittedInput += inputTokens;
+    turn.emittedCacheRead += cacheRead;
+    this.lastContextUsed = used;
+    this.lastContextAt = now;
+    return mapUsage({
+      inputTokens,
+      ...(cacheRead > 0 ? { cachedReadTokens: cacheRead } : {}),
+    });
+  }
+
+  /**
+   * Reconciles `PromptResult.usage` (cumulative across all internal LLM rounds in the turn)
+   * against tokens already attributed on intermediate `tool-calls` steps.
+   */
+  reconcileTurnUsage(turn: LiveTurn, usage?: AcpUsage): LanguageModelV3Usage {
+    this.recordContextUsed(turn.contextUsed);
+    if (!usage) return mapUsage(undefined);
+    return mapUsage({
+      ...usage,
+      ...(usage.inputTokens !== undefined
+        ? { inputTokens: Math.max(0, usage.inputTokens - turn.emittedInput) }
+        : {}),
+      ...(usage.cachedReadTokens !== undefined
+        ? { cachedReadTokens: Math.max(0, usage.cachedReadTokens - turn.emittedCacheRead) }
+        : {}),
+    });
   }
 
   /** Opens a new agy session (closing the current one, if any). */
@@ -330,7 +398,10 @@ export class LiveSession implements PoolEntry {
         const merged = { ...this.toolCalls.get(u.toolCallId), ...definedOnly(u as AcpToolCall) } as AcpToolCall;
         this.toolCalls.set(u.toolCallId, merged);
       }
-      if (u.sessionUpdate === "usage_update" && typeof u.used === "number") turn.contextUsed = u.used;
+      if (u.sessionUpdate === "usage_update" && typeof u.used === "number" && Number.isFinite(u.used)) {
+        turn.contextUsed = u.used;
+        if (u.used > 0) turn.pendingStepUsed = u.used;
+      }
       const contextSize = validContextLimit(u);
       if (contextSize !== undefined) {
         const modelId = this.currentModelId ?? this.config.session.modelId;
