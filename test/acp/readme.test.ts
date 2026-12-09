@@ -12,6 +12,7 @@ describe("README", () => {
       "~/.gemini/config/plugins",
       "read_file",
       "OpenCode permission rules",
+      "same version of this plugin",
       "~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge",
       "GEMINI_API_KEY",
       "1.5.10",

@@ -640,7 +640,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       out.error(
         new AgyAcpError(
           "other",
-          `agy tried to use the built-in tool "${outcome.toolName}", which the google-agy-acp provider does not allow. The turn was cancelled.`,
+          `agy tried to use the built-in tool "${outcome.toolName}", which the google-agy-acp provider does not allow. The turn was cancelled.${
+            outcome.toolName === "read_file" ? " To read a file, use the OpenCode read tool through call_mcp_tool." : ""
+          }`,
         ),
       );
       return { kind: "ended" };
