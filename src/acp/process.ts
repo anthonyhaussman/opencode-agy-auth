@@ -23,7 +23,33 @@ export type AgyAuthMethod = "oauth-personal" | "oauth-business" | "gemini-api-ke
 
 export type AcpContentBlock =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
+
+/** ACP `agentCapabilities.promptCapabilities`; absent flags mean unsupported. */
+export interface AcpPromptCapabilities {
+  image?: boolean;
+  audio?: boolean;
+  embeddedContext?: boolean;
+}
+
+function mediaNote(kind: string, mimeType: string): AcpContentBlock {
+  return { type: "text", text: `[${kind} omitted: ${mimeType} not supported by this agy version]` };
+}
+
+/**
+ * Replaces media blocks the agent did not advertise with short text notes. Images
+ * stay as before when the agent reports no prompt capabilities (agy older than 1.5.27).
+ */
+export function fitPromptBlocks(blocks: AcpContentBlock[], caps: AcpPromptCapabilities | undefined): AcpContentBlock[] {
+  return blocks.map((b) => {
+    if (b.type === "image" && caps && caps.image === false) return mediaNote("image", b.mimeType);
+    if (b.type === "audio" && caps?.audio !== true) return mediaNote("audio", b.mimeType);
+    if (b.type === "resource" && caps?.embeddedContext !== true) return mediaNote("file", b.resource.mimeType);
+    return b;
+  });
+}
 
 export interface AcpToolCall {
   toolCallId: string;
@@ -55,7 +81,11 @@ export interface AcpModelInfo {
 
 export interface AcpInitializeResult {
   protocolVersion?: number;
-  agentCapabilities?: { loadSession?: boolean; [key: string]: unknown };
+  agentCapabilities?: {
+    loadSession?: boolean;
+    promptCapabilities?: AcpPromptCapabilities;
+    [key: string]: unknown;
+  };
   authMethods?: Array<{ id: string; name?: string }>;
   [key: string]: unknown;
 }
@@ -388,7 +418,8 @@ export class AgyAcpProcess {
   async prompt(sessionId: string, blocks: AcpContentBlock[]): Promise<PromptResult> {
     this.inflightPrompts++;
     try {
-      const res = await this.rpc<any>("session/prompt", { sessionId, prompt: blocks });
+      const prompt = fitPromptBlocks(blocks, this.initializeResult.agentCapabilities?.promptCapabilities);
+      const res = await this.rpc<any>("session/prompt", { sessionId, prompt });
       return { stopReason: res.stopReason, usage: res.usage };
     } finally {
       this.inflightPrompts--;

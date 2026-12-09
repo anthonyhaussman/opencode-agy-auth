@@ -123,7 +123,7 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.providerID = AGY_ACP_PROVIDER_ID;
   m.name = model.name ?? model.modelId;
   m.family = family(model.modelId);
-  m.capabilities = { tools: true, temperature: false, input: ["text", "image"], output: ["text"] };
+  m.capabilities = { tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] };
   m.limit = { context: model.contextLimit ?? DEFAULT_CONTEXT_LIMIT, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
   m.variants = [];

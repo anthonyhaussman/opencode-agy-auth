@@ -444,7 +444,33 @@ describe("decideSync", () => {
       { type: "image", data: "AQID", mimeType: "image/png" },
       { type: "image", data: "QUJD", mimeType: "image/jpeg" },
       { type: "text", text: "[image url: https://x.test/a.gif]" },
-      { type: "text", text: "[file omitted: application/pdf]" },
+      { type: "resource", resource: { uri: "file:///attachments/attachment", mimeType: "application/pdf", blob: "AA" } },
+    ]);
+  });
+
+  it("converts audio, video and pdf attachments and notes the rest", () => {
+    const d = decideSync(undefined, [
+      {
+        role: "user",
+        content: [
+          { type: "file", mediaType: "audio/wav", data: new Uint8Array([1, 2, 3]) },
+          { type: "file", mediaType: "video/mp4", filename: "my clip.mp4", data: "VklE" },
+          { type: "file", mediaType: "application/pdf", filename: " ", data: new Uint8Array([65]) },
+          { type: "file", mediaType: "video/mp4", data: new URL("https://x.test/v.mp4") },
+          { type: "file", mediaType: "audio/mpeg", data: new URL("https://x.test/a.mp3") },
+          { type: "file", mediaType: "text/csv", filename: "data.csv", data: "YQ==" },
+          { type: "file", data: "YQ==" },
+        ],
+      },
+    ] as any, "fp");
+    expect(d.blocks).toEqual([
+      { type: "audio", data: "AQID", mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "file:///attachments/my%20clip.mp4", mimeType: "video/mp4", blob: "VklE" } },
+      { type: "resource", resource: { uri: "file:///attachments/attachment", mimeType: "application/pdf", blob: "QQ==" } },
+      { type: "text", text: "[file url: https://x.test/v.mp4]" },
+      { type: "text", text: "[audio url: https://x.test/a.mp3]" },
+      { type: "text", text: "[file omitted: data.csv]" },
+      { type: "text", text: "[file omitted: attachment]" },
     ]);
   });
 });

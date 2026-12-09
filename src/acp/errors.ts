@@ -11,6 +11,7 @@ export type AgyErrorCode =
   | "crash"
   | "rate_limited"
   | "empty_reply"
+  | "invalid_prompt"
   | "other";
 
 export const BRIDGE_NOT_CONNECTED_TEXT =
@@ -21,6 +22,7 @@ export const TOS_DISABLED_TEXT =
 
 const TOS_MARKER = "disabled in this account for violation of Terms of Service";
 const ACP_AUTH_REQUIRED_CODE = -32000;
+const JSONRPC_INVALID_PARAMS_CODE = -32602;
 
 /** Error with a known classification, raised by the provider itself. */
 export class AgyAcpError extends Error {
@@ -77,6 +79,12 @@ export function classifyAgyError(e: unknown): { code: AgyErrorCode; message: str
     return {
       code: "auth_required",
       message: `agy authentication required (${text}). Sign in by running "agy", or switch the google-agy-acp provider to the Gemini API key or Vertex (Agent Platform) method.`,
+    };
+  }
+  if (e instanceof JsonRpcError && e.code === JSONRPC_INVALID_PARAMS_CODE && /invalid prompt/i.test(text)) {
+    return {
+      code: "invalid_prompt",
+      message: `agy rejected the prompt (${text}). Remove or shrink the attached file, then retry.`,
     };
   }
   if (/\bENOENT\b/.test(text)) return { code: "missing", message: MISSING_TEXT };

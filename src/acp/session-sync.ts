@@ -153,25 +153,42 @@ export function renderToolIndex(tools: BridgeToolDef[]): string {
 type Part = { type: string; [k: string]: any };
 
 function fileNote(p: Part): string {
-  return `[file omitted: ${p.filename ?? p.mediaType}]`;
+  return `[file omitted: ${p.filename ?? p.mediaType ?? "attachment"}]`;
+}
+
+function base64Of(data: unknown): string {
+  return data instanceof Uint8Array ? Buffer.from(data).toString("base64") : String(data);
+}
+
+/** Embedded resources need a URI; agy only uses it as a label when the blob is inline. */
+function attachmentUri(p: Part): string {
+  const name = typeof p.filename === "string" && p.filename.trim() !== "" ? p.filename.trim() : "attachment";
+  return `file:///attachments/${encodeURIComponent(name)}`;
+}
+
+/** agy 1.5.27+ reads audio inline and video or PDF as embedded resources. */
+function fileBlock(p: Part): AcpContentBlock {
+  const mediaType: string = typeof p.mediaType === "string" ? p.mediaType : "";
+  const kind = mediaType.startsWith("image/")
+    ? "image"
+    : mediaType.startsWith("audio/")
+      ? "audio"
+      : mediaType.startsWith("video/") || mediaType === "application/pdf"
+        ? "resource"
+        : undefined;
+  if (!kind) return { type: "text", text: fileNote(p) };
+  if (p.data instanceof URL) return { type: "text", text: `[${kind === "resource" ? "file" : kind} url: ${p.data.toString()}]` };
+  const data = base64Of(p.data);
+  if (kind === "resource") return { type: "resource", resource: { uri: attachmentUri(p), mimeType: mediaType, blob: data } };
+  return { type: kind, data, mimeType: mediaType };
 }
 
 function userBlocks(m: LanguageModelV3Message): AcpContentBlock[] {
   if (m.role !== "user") return [];
   const out: AcpContentBlock[] = [];
   for (const p of m.content as Part[]) {
-    if (p.type === "text") {
-      out.push({ type: "text", text: p.text });
-    } else if (p.type === "file" && typeof p.mediaType === "string" && p.mediaType.startsWith("image/")) {
-      if (p.data instanceof URL) {
-        out.push({ type: "text", text: `[image url: ${p.data.toString()}]` });
-      } else {
-        const data = p.data instanceof Uint8Array ? Buffer.from(p.data).toString("base64") : String(p.data);
-        out.push({ type: "image", data, mimeType: p.mediaType });
-      }
-    } else if (p.type === "file") {
-      out.push({ type: "text", text: fileNote(p) });
-    }
+    if (p.type === "text") out.push({ type: "text", text: p.text });
+    else if (p.type === "file") out.push(fileBlock(p));
   }
   return out;
 }

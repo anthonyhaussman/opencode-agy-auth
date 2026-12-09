@@ -642,8 +642,8 @@ describe("registerAgyAcpProvider: catalog", () => {
     await rec.apply();
     const mHigh = rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`);
     const mLow = rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`);
-    expect(mHigh.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image"], output: ["text"] });
-    expect(mLow.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image"], output: ["text"] });
+    expect(mHigh.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] });
+    expect(mLow.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] });
     expect(mHigh.limit.context).toBe(1_048_576);
     expect(mLow.limit.context).toBe(1_048_576);
 
