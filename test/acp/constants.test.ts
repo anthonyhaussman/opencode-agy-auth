@@ -10,6 +10,9 @@ import {
   BRIDGE_SERVER_NAME,
   MCP_HARD_TIMEOUT_MS,
   MCP_SOFT_TIMEOUT_MS,
+  AGY_TOOL_TIMEOUT_ENV,
+  MAX_SOFT_TIMEOUT_MS,
+  MIN_TOOL_TIMEOUT_MS,
   SIDE_POOL_KEY,
   agyAcpDataDir,
   agyMcpSchemaDir,
@@ -30,6 +33,13 @@ describe("acp constants", () => {
 
   it("soft timeout is below hard timeout", () => {
     expect(MCP_SOFT_TIMEOUT_MS).toBeLessThan(MCP_HARD_TIMEOUT_MS);
+  });
+
+  it("caps the configurable soft timeout below agy's MCP limit", () => {
+    expect(MCP_SOFT_TIMEOUT_MS).toBeLessThanOrEqual(MAX_SOFT_TIMEOUT_MS);
+    expect(MAX_SOFT_TIMEOUT_MS).toBeLessThan(MCP_HARD_TIMEOUT_MS);
+    expect(MIN_TOOL_TIMEOUT_MS).toBe(1_000);
+    expect(AGY_TOOL_TIMEOUT_ENV).toBe("OPENCODE_AGY_TOOL_TIMEOUT_MS");
   });
 
   it("allows exactly four builtins", () => {
