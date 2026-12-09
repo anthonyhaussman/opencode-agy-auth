@@ -42,8 +42,9 @@ describe("acp constants", () => {
     expect(AGY_TOOL_TIMEOUT_ENV).toBe("OPENCODE_AGY_TOOL_TIMEOUT_MS");
   });
 
-  it("allows exactly four builtins", () => {
-    expect(ALLOWED_BUILTINS.size).toBe(4);
+  it("allows exactly three builtins, without read_file", () => {
+    expect(ALLOWED_BUILTINS.size).toBe(3);
+    expect(ALLOWED_BUILTINS.has("read_file")).toBe(false);
     expect(ALLOWED_BUILTINS.has("call_mcp_tool")).toBe(false);
   });
 

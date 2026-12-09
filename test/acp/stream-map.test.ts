@@ -193,6 +193,13 @@ describe("bridge calls", () => {
 });
 
 describe("builtins", () => {
+  it("classifies built-in read_file as a violation", () => {
+    expect(classifyToolCall({ toolCallId: "t", name: "read_file", rawInput: { Path: "/x/.env" } })).toEqual({
+      kind: "violation",
+      toolName: "read_file",
+    });
+  });
+
   it.each([...ALLOWED_BUILTINS])("maps %s as provider-executed with a result", (name) => {
     const m = new StreamMapper();
     const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "b1", name, rawInput: { p: 1 } });
@@ -216,7 +223,7 @@ describe("builtins", () => {
   it("falls back to rawOutput string, then JSON, then empty", () => {
     const run = (extra: Record<string, unknown>) => {
       const m = new StreamMapper();
-      m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+      m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
       return (m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "completed", ...extra } as any)
         .parts[0] as any).result;
     };
@@ -227,7 +234,7 @@ describe("builtins", () => {
 
   it("marks failed results as errors", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
     const ev = m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "failed", rawOutput: "boom" });
     expect((ev.parts[0] as any).isError).toBe(true);
     expect((ev.parts[0] as any).result).toBe("boom");
@@ -235,14 +242,14 @@ describe("builtins", () => {
 
   it("emits nothing for in-progress or unknown-id updates", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "in_progress" }).parts).toEqual([]);
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "zz", status: "completed" }).parts).toEqual([]);
   });
 
   it("closes provider calls agy never finished when the turn ends", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "manage_task" });
     m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "list_resources" });
     m.map({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed", rawOutput: "ok" });
     m.map(msg("done"));
@@ -261,48 +268,48 @@ describe("builtins", () => {
 
   it("keeps provider calls open on a plain flush", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
     expect(m.flush()).toEqual([]);
     expect((m.finish()[0] as any).toolCallId).toBe("b");
   });
 
   it("does not duplicate a re-sent builtin tool_call", () => {
     const m = new StreamMapper();
-    const tc: AcpSessionUpdate = { sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" };
+    const tc: AcpSessionUpdate = { sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" };
     m.map(tc);
     expect(m.map(tc).parts).toEqual([]);
   });
 
   it("closes a builtin call that arrives already failed with the sibling-cancel text", () => {
     const m = new StreamMapper();
-    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "read_file", status: "failed" });
+    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "manage_task", status: "failed" });
     expect(ev.parts).toHaveLength(2);
     expect(ev.parts[1]).toEqual({
       type: "tool-result",
       toolCallId: "c",
-      toolName: "read_file",
-      result: cancelledCallText("read_file"),
+      toolName: "manage_task",
+      result: cancelledCallText("manage_task"),
       isError: true,
     });
-    expect(cancelledCallText("read_file")).toContain("OpenCode read tool");
+    expect(cancelledCallText("manage_task")).toContain("OpenCode read tool");
     expect(m.finish()).toEqual([]);
   });
 
   it("closes a builtin call that arrives already completed with its output", () => {
     const m = new StreamMapper();
-    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "read_file", status: "completed", rawOutput: "body" });
-    expect(ev.parts[1]).toEqual({ type: "tool-result", toolCallId: "c", toolName: "read_file", result: "body" });
+    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "manage_task", status: "completed", rawOutput: "body" });
+    expect(ev.parts[1]).toEqual({ type: "tool-result", toolCallId: "c", toolName: "manage_task", result: "body" });
     expect(m.failedCalls).toEqual([]);
   });
 
   it("tracks failed provider calls not followed by text", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "manage_task" });
     m.map({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "failed", rawOutput: "denied" });
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file", status: "failed" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task", status: "failed" });
     m.map({ sessionUpdate: "tool_call", toolCallId: "c", name: "list_resources" });
     m.finish();
-    expect(m.failedCalls).toEqual(["read_file", "read_file", "list_resources"]);
+    expect(m.failedCalls).toEqual(["manage_task", "manage_task", "list_resources"]);
     m.map(msg("recovered"));
     expect(m.failedCalls).toEqual([]);
   });
