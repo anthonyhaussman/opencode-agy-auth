@@ -109,7 +109,7 @@ describe("template", () => {
     const dir = agyPluginTemplateDir();
     const plugin = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
     expect(plugin.name).toBe("opencode-bridge");
-    expect(AGY_PLUGIN_VERSION).toBe("1.1.0");
+    expect(AGY_PLUGIN_VERSION).toBe("1.2.0");
     expect(plugin.version).toBe(AGY_PLUGIN_VERSION);
 
     const primary = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8"));
@@ -118,13 +118,14 @@ describe("template", () => {
       mainAgent: true,
       subagent: false,
       enable_mcp_tools: true,
-      tools: ["read_file"],
+      tools: [],
     });
     expect(primary.body).toContain("call_mcp_tool");
     expect(primary.body).toContain("opencode-bridge_bridge");
     expect(primary.body).toMatch(/system prompt/i);
-    expect(primary.body).toMatch(/directly without reading schema files/i);
-    expect(primary.body).toContain("~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/<tool>.json");
+    expect(primary.body).toContain("OpenCode `read`");
+    expect(primary.body).not.toMatch(/read_file/);
+    expect(primary.body).not.toContain("opencode-bridge_bridge/<tool>.json");
     expect(primary.body).not.toMatch(/before the first call/i);
     expect(primary.body).not.toContain(String.fromCharCode(0x2014));
 
