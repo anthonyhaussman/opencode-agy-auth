@@ -18,7 +18,7 @@ import {
   type AgyAcpDeps,
 } from "../../src/acp/language-model";
 import { McpBridge, PendingTools } from "../../src/acp/mcp-bridge";
-import { decidePermission, openCodeToolOutputDir } from "../../src/acp/permission";
+import { decidePermission } from "../../src/acp/permission";
 import { AgyProcessPool } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
@@ -605,12 +605,12 @@ describe("AgyAcpLanguageModel", () => {
       NEW,
       {
         expect: "session/prompt",
-        toolCall: { name: "read_file", toolCallId: "b1", rawInput: { path: "/x" }, output: "contents" },
+        toolCall: { name: "manage_task", toolCallId: "b1", rawInput: { action: "list" }, output: "contents" },
         reply: END,
       },
     ]);
     const parts = await run(h, opts([user("read")]));
-    expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ toolName: "read_file", providerExecuted: true });
+    expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ toolName: "manage_task", providerExecuted: true });
     expect(parts.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "b1", result: "contents" });
     expect(finishOf(parts).finishReason.unified).toBe("stop");
   });
@@ -826,14 +826,14 @@ describe("AgyAcpLanguageModel", () => {
   const DENIED_BATCH = {
     expect: "session/prompt",
     notify: [
-      toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r1", name: "read_file", rawInput: { Path: "/x/a.md" } }),
+      toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r1", name: "list_resources", rawInput: { Path: "/x/a.md" } }),
       toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "r1", status: "failed", rawOutput: "user denied permission" }),
-      toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r2", name: "read_file", status: "failed", rawInput: { Path: "/x/b.md" } }),
+      toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r2", name: "list_resources", status: "failed", rawInput: { Path: "/x/b.md" } }),
     ],
     reply: END,
   };
 
-  it("continues once in the same step when agy ends the turn after a denied read_file batch", async () => {
+  it("continues once in the same step when agy ends the turn after a denied built-in batch", async () => {
     const h = harness([INIT, AUTH, NEW, DENIED_BATCH, PROMPT_OK]);
     const parts = await run(h, opts([user("hello")]));
     expect(errorsOf(parts)).toHaveLength(0);
@@ -851,7 +851,7 @@ describe("AgyAcpLanguageModel", () => {
   it("continues only once per step", async () => {
     const again = {
       ...DENIED_BATCH,
-      notify: [toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r3", name: "read_file", status: "failed" })],
+      notify: [toolUpdate({ sessionUpdate: "tool_call", toolCallId: "r3", name: "list_resources", status: "failed" })],
     };
     const h = harness([INIT, AUTH, NEW, DENIED_BATCH, again]);
     const parts = await run(h, opts([user("hello")]));
@@ -859,7 +859,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(parts).finishReason.unified).toBe("stop");
   });
 
-  it("continues once when a resumed turn ends after a denied read_file batch", async () => {
+  it("continues once when a resumed turn ends after a denied built-in batch", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -1645,7 +1645,7 @@ describe("AgyAcpLanguageModel", () => {
     extraCleanup.push(async () => {
       vi.unstubAllEnvs();
     });
-    const outDir = openCodeToolOutputDir(process.env);
+    const outDir = path.join(h.dir, "opencode", "tool-output");
     mkdirSync(outDir, { recursive: true });
     const outFile = path.join(outDir, "side-perm-test.txt");
     writeFileSync(outFile, "secret");
@@ -1658,7 +1658,7 @@ describe("AgyAcpLanguageModel", () => {
         { optionId: "deny", kind: "reject_once" as const },
       ],
     };
-    expect(decidePermission(readReq).allowed).toBe(true);
+    expect(decidePermission(readReq).allowed).toBe(false);
     const deniedRead = await handler(readReq);
     expect(deniedRead).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("read_file"));

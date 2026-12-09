@@ -307,7 +307,7 @@ export class LiveSession implements PoolEntry {
     }
     const { response, allowed } = decidePermission({ ...req, toolCall });
     if (allowed && classifyToolCall(toolCall).kind === "bridge") {
-      // Bridge calls wait on OpenCode; allowed built-ins (read_file) run inside agy.
+      // Bridge calls wait on OpenCode; nothing else is allowed.
       this.turn?.parked.add(id);
       this.turn?.signal.fire();
     } else if (!allowed) {

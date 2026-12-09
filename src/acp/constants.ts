@@ -41,7 +41,6 @@ export const BRIDGE_SERVER_NAME = "opencode-bridge_bridge";
 export const BRIDGE_TOOL_NAME = "call_mcp_tool";
 
 export const ALLOWED_BUILTINS: ReadonlySet<string> = new Set([
-  "read_file",
   "list_resources",
   "read_resource",
   "manage_task",
