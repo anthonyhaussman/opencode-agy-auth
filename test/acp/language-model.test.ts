@@ -575,6 +575,22 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(true);
   });
 
+  it("cancels a stale read_file call and points the model at OpenCode read", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      { expect: "session/prompt", toolCall: { name: "read_file", toolCallId: "rf1", rawInput: { Path: ".env" } }, reply: END },
+    ]);
+    const parts = await run(h, opts([user("read .env")], { tools: [READ_TOOL] }));
+    const errors = errorsOf(parts);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.message).toContain("read_file");
+    expect(errors[0].error.message).toContain("use the OpenCode read tool through call_mcp_tool");
+    expect(parts.some((p) => p.type === "tool-call")).toBe(false);
+    await waitFor(() => h.recv("session/cancel").length === 1);
+  });
+
   it("permission_rejects_foreign_server", async () => {
     const h = harness([
       INIT,

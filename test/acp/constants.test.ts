@@ -18,6 +18,7 @@ import {
   agyMcpSchemaDir,
 } from "../../src/acp/constants";
 import os from "node:os";
+import path from "node:path";
 
 describe("acp constants", () => {
   it("builds the bridge server name", () => {
@@ -55,6 +56,15 @@ describe("acp constants", () => {
   it("falls back to HOME then os.homedir for data dir", () => {
     expect(agyAcpDataDir({ HOME: "/h" })).toBe("/h/.local/share/opencode/agy-acp");
     expect(agyAcpDataDir({})).toBe(`${os.homedir()}/.local/share/opencode/agy-acp`);
+  });
+
+  it("resolves the win32 data dir from XDG_DATA_HOME, LOCALAPPDATA, USERPROFILE, HOME, then os.homedir", () => {
+    const join = (...p: string[]) => path.join(...p, "opencode", "agy-acp");
+    expect(agyAcpDataDir({ XDG_DATA_HOME: "/x", LOCALAPPDATA: "/l" }, "win32")).toBe(join("/x"));
+    expect(agyAcpDataDir({ LOCALAPPDATA: "/l", USERPROFILE: "/u" }, "win32")).toBe(join("/l"));
+    expect(agyAcpDataDir({ USERPROFILE: "/u", HOME: "/h" }, "win32")).toBe(join("/u", ".local", "share"));
+    expect(agyAcpDataDir({ HOME: "/h" }, "win32")).toBe(join("/h", ".local", "share"));
+    expect(agyAcpDataDir({}, "win32")).toBe(join(os.homedir(), ".local", "share"));
   });
 
   it("resolves the mcp schema dir", () => {
