@@ -11,7 +11,7 @@ describe("README", () => {
       "agy plugin uninstall opencode-bridge",
       "~/.gemini/config/plugins",
       "read_file",
-      "outside the workspace",
+      "OpenCode permission rules",
       "~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge",
       "GEMINI_API_KEY",
       "1.5.10",

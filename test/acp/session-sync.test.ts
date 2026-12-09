@@ -169,9 +169,10 @@ describe("renderCheckpoint / renderToolIndex", () => {
     expect(renderToolIndex([])).toBe("");
   });
 
-  it("tool index steers out-of-workspace reads to the OpenCode read tool", () => {
+  it("tool index steers all reads to the OpenCode read tool", () => {
     const out = renderToolIndex([{ name: "read", inputSchema: {} }]);
-    expect(out).toContain("built-in read_file only works inside the workspace");
+    expect(out).toContain("Read files with the OpenCode read tool through call_mcp_tool; agy built-in read_file is disabled.");
+    expect(out).not.toContain("inside the workspace");
     expect(out).toContain("OpenCode read tool");
   });
 

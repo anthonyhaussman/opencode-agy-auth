@@ -74,7 +74,7 @@ function resultText(tc: AcpToolCall): string {
 export function cancelledCallText(toolName: string): string {
   return (
     `agy cancelled ${toolName} because another call in the same step was denied or failed. ` +
-    "Retry it; to read a path outside the workspace, use the OpenCode read tool."
+    "Retry it; to read a file, use the OpenCode read tool."
   );
 }
 

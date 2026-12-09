@@ -292,6 +292,7 @@ describe("builtins", () => {
       isError: true,
     });
     expect(cancelledCallText("manage_task")).toContain("OpenCode read tool");
+    expect(cancelledCallText("manage_task")).not.toContain("outside the workspace");
     expect(m.finish()).toEqual([]);
   });
 
