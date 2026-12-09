@@ -161,6 +161,8 @@ describe("materializeAgyPlugin", () => {
     const raw = fs.readFileSync(path.join(dir, "mcp_config.json"), "utf8");
     const cfg = JSON.parse(raw);
     expect(cfg.mcpServers.bridge.command).toBe("/usr/bin/node");
+    // The shared global plugin never carries a per-user tool timeout.
+    expect(Object.keys(cfg.mcpServers.bridge).sort()).toEqual(["args", "command"]);
     const proxy = cfg.mcpServers.bridge.args[0] as string;
     expect(path.isAbsolute(proxy)).toBe(true);
     expect(proxy.endsWith("bridge-proxy.mjs")).toBe(true);

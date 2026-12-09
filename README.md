@@ -69,7 +69,7 @@ Pick a method when connecting the `google-agy-acp` provider:
 - **`read_file` is not sandboxed.** agy's own `read_file` can read any file your user can read, including files outside the workspace, without a permission prompt. It is read-only and appears in OpenCode as a provider-executed call. Other agy built-ins (`write_file`, `run_command` and so on) are rejected.
 - **Shared schema cache.** agy caches tool schemas in `~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/`, shared by all sessions. Concurrent sessions with different tool sets can see each other's schemas; calls to a tool the session does not have are rejected by the bridge.
 - **Other MCP servers are blocked.** MCP servers from other agy plugins are blocked by permission rejection.
-- **Long tool runs.** agy times MCP calls out at 180 s. OpenCode tools that run longer than 170 s return "still running" to agy, and the result is delivered with the next message.
+- **Long tool runs.** agy times MCP calls out at 180 s. OpenCode tools that run longer than 170 s return "still running" to agy, and the result is delivered with the next message. To hand control back sooner, set `toolTimeout` (ms) on the provider (see [Tool timeout](#tool-timeout)).
 - **Process lifetime.** The plugin setup returns a cleanup disposer that terminates active agy child processes when the plugin unloads. Idle processes also exit after 5 minutes or when OpenCode exits.
 
 ### Environment variables
@@ -77,6 +77,22 @@ Pick a method when connecting the `google-agy-acp` provider:
 - `OPENCODE_AGY_PATH`: path to the agy binary (default: `agy` on `PATH`).
 - `AGY_ACP_DEBUG=1`: write a debug log of each agy child process (spawn, ACP JSON-RPC traffic, stderr, exit). The bridge token and the Gemini API key are redacted; prompts and tool output are logged as-is. Off by default.
 - `AGY_ACP_DEBUG_FILE`: debug log path (default: `$XDG_DATA_HOME/opencode/agy-acp/debug.log`, or `~/.local/share/opencode/agy-acp/debug.log`). Created with mode 0600.
+- `OPENCODE_AGY_TOOL_TIMEOUT_MS`: fallback for the `toolTimeout` provider option below.
+
+### Tool timeout
+
+The provider option `toolTimeout` sets how long (in ms) an OpenCode tool call may run before the bridge answers agy with "still running" (default 170000):
+
+```jsonc
+// opencode.json
+{
+  "providers": {
+    "google-agy-acp": { "request": { "body": { "toolTimeout": 120000 } } }
+  }
+}
+```
+
+The v1 form `"provider": { "google-agy-acp": { "options": { "toolTimeout": 120000 } } }` works too. The option wins over `OPENCODE_AGY_TOOL_TIMEOUT_MS`. Values are clamped to 1-170 s: agy's 180 s MCP limit is fixed and has no config key, so the timeout can only be lowered. Invalid values are ignored.
 
 ## Migrating from the `google-agy` provider
 
