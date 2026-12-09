@@ -441,3 +441,22 @@ Date: 2026-12-08. OpenCode 2.4.6. Audited through ACP and CLI JSON outputs (no d
 - MCP wait limit: a blocked bridge `tools/call` failed `180.01 s` after allow with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`. Still 180 s (bridge soft-reply stays 170 s).
 - antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `158.52 s`; `tools.opencode.sessionMove` succeeds in `2.80 s`. README note stays unchanged.
 - `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Re-check on agy 1.5.27
+
+Date: 2026-12-09. OpenCode 2.5.0. Audited through ACP and CLI JSON outputs (no direct Code Assist calls).
+
+- Release delta (`1.5.27`):
+  - `initialize` reports `agentInfo.version` `1.5.27` and adds `agentCapabilities.promptCapabilities: { image: true, audio: true, embeddedContext: true }`. Other capabilities, `authMethods`, and the `authenticate` tier (`g1-pro-tier`) are unchanged. `initialize` also carries snake_case duplicates (`load_session`, `session_capabilities`, `mcp_capabilities`); the provider ignores them.
+  - `session/new` is unchanged (20 models, 4 modes, `configOptions` `model`, `thought_level`, `mode`). The `opencode` agent without the bridge still lists `read_file, manage_task`.
+  - Multimodal prompts, probed live on the `opencode` agent: inline `{ type: "audio", mimeType, data }` blocks work, and so do embedded `{ type: "resource", resource: { uri, mimeType, blob } }` blocks for `audio/wav`, `video/mp4`, and `application/pdf`. A `resource_link` to a `file://` URI makes agy call `read_file`, which the permission policy rejects, so the provider never sends `resource_link`. Malformed media returns JSON-RPC `-32602` with `Invalid prompt: prompt[N]: ...`.
+  - Provider changes: `src/acp/session-sync.ts` maps `audio/*` file parts to `audio` blocks and `video/*` and `application/pdf` file parts to embedded `resource` blocks (`file:///attachments/<name>`). Before `session/prompt`, `fitPromptBlocks` in `src/acp/process.ts` replaces every block type that `promptCapabilities` does not advertise with a text note (images are kept when agy advertises nothing, as before). The catalog input modalities are `text, image, audio, video, pdf`. `src/acp/errors.ts` classifies `-32602` `Invalid prompt` as non-retryable `invalid_prompt`.
+  - Other notes (403 classification, more than 64 steps `tool call id not found`, headless `PreToolUse` ask/deny, `/usage` crash on a missing reset timestamp) need no provider change.
+- Quota CLI and models: `agy -p /usage --output-format json` keeps `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, and `reset_time`. The `3p-5h` bucket can omit `reset_time`; `opencode-quota` already treats it as optional. `agy --output-format stream-json models` returns 20 models.
+- Restricted agent gating (`opencode-bridge` `1.1.0`, `agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning):
+  - `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`: 3/3 passed (plain prompt, echo bridge round-trip, never lets `write_file` succeed).
+  - The `opencode-side` agent and `agy acp --login` were not re-checked.
+- Permission shape and denied `read_file`: the bridge `call_mcp_tool` permission shape is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). A denied out-of-workspace `read_file` still fails its sibling call and ends the turn with `end_turn` (4.76 s).
+- MCP wait limit: a blocked bridge `tools/call` failed `180.00 s` after the claim with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s (bridge soft-reply stays 170 s). The probe must wait for the bridge client (`waitForClient`) before `session/prompt`, as `src/acp/live-session.ts` does; otherwise the model reports `call_mcp_tool` as unavailable.
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `138.11 s`; `tools.opencode.sessionMove` succeeds in `4.25 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`: older agy versions advertise no `promptCapabilities`, so the provider sends them text notes instead of audio, video, and PDF blocks.
