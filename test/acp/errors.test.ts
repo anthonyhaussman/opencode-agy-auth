@@ -31,6 +31,16 @@ describe("classifyAgyError", () => {
     expect(e.message).toContain("agy");
   });
 
+  it("classifies -32602 invalid prompt rejections", () => {
+    const e = classifyAgyError(
+      new JsonRpcError(-32602, "Invalid prompt: prompt[1]: audio: data is not valid base64: illegal base64 data at input byte 0"),
+    );
+    expect(e.code).toBe("invalid_prompt");
+    expect(e.message).toContain("agy rejected the prompt (Invalid prompt: prompt[1]");
+    expect(e.message).toContain("Remove or shrink the attached file");
+    expect(classifyAgyError(new JsonRpcError(-32602, "bad session id")).code).toBe("other");
+  });
+
   it("classifies missing and too_old probes", () => {
     expect(classifyAgyError({ status: "missing" }).code).toBe("missing");
     const old = classifyAgyError({ status: "too_old", path: "/x", version: "1.0.0" });

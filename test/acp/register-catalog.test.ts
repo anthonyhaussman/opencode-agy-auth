@@ -223,7 +223,7 @@ describe("applyModelRecord", () => {
     expect(record.capabilities).toEqual({
       tools: true,
       temperature: false,
-      input: ["text", "image"],
+      input: ["text", "image", "audio", "video", "pdf"],
       output: ["text"],
     });
     expect(record.limit).toEqual({ context: DEFAULT_CONTEXT_LIMIT, output: 65_536 });
@@ -235,7 +235,7 @@ describe("applyModelRecord", () => {
     expect(record.capabilities).toEqual({
       tools: true,
       temperature: false,
-      input: ["text", "image"],
+      input: ["text", "image", "audio", "video", "pdf"],
       output: ["text"],
     });
     expect(record.limit).toEqual({ context: 1_000_000, output: 65_536 });

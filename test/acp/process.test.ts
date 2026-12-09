@@ -9,6 +9,7 @@ import {
   AgyProcessPool,
   applyAgyAuthEnv,
   buildAgyEnv,
+  fitPromptBlocks,
   readPackageVersion,
   type AgyProcessOptions,
   type PoolEntry,
@@ -157,6 +158,22 @@ describe("applyAgyAuthEnv", () => {
   });
   it("agent-platform sets ADC", () => {
     expect(applyAgyAuthEnv({}, { authMethod: "agent-platform" }).AGY_ADC_AUTH).toBe("true");
+  });
+});
+
+describe("fitPromptBlocks", () => {
+  const image = { type: "image" as const, data: "AQID", mimeType: "image/png" };
+  const text = { type: "text" as const, text: "hi" };
+
+  it("keeps images when the agent reports no prompt capabilities", () => {
+    expect(fitPromptBlocks([text, image], undefined)).toEqual([text, image]);
+  });
+
+  it("drops images only when the agent explicitly disables them", () => {
+    expect(fitPromptBlocks([image], { image: false })).toEqual([
+      { type: "text", text: "[image omitted: image/png not supported by this agy version]" },
+    ]);
+    expect(fitPromptBlocks([image], { audio: true })).toEqual([image]);
   });
 });
 
@@ -367,6 +384,41 @@ describe("AgyAcpProcess", () => {
       sessionId: "s1",
       prompt: [{ type: "text", text: "hi" }],
     });
+  });
+
+  it("sends media blocks the agent advertises in promptCapabilities", async () => {
+    const t = setup([
+      {
+        expect: "initialize",
+        reply: {
+          protocolVersion: 1,
+          agentCapabilities: { promptCapabilities: { image: true, audio: true, embeddedContext: true } },
+        },
+      },
+      { expect: "session/prompt", reply: { stopReason: "end_turn" } },
+    ]);
+    const p = await t.start();
+    const blocks = [
+      { type: "audio" as const, data: "AQID", mimeType: "audio/wav" },
+      { type: "resource" as const, resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
+    ];
+    await p.prompt("s1", blocks);
+    expect(t.recv("session/prompt")[0].message.params.prompt).toEqual(blocks);
+  });
+
+  it("replaces unadvertised media blocks with text notes", async () => {
+    const t = setup([INIT, { expect: "session/prompt", reply: { stopReason: "end_turn" } }]);
+    const p = await t.start();
+    await p.prompt("s1", [
+      { type: "image", data: "AQID", mimeType: "image/png" },
+      { type: "audio", data: "AQID", mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
+    ]);
+    expect(t.recv("session/prompt")[0].message.params.prompt).toEqual([
+      { type: "image", data: "AQID", mimeType: "image/png" },
+      { type: "text", text: "[audio omitted: audio/wav not supported by this agy version]" },
+      { type: "text", text: "[file omitted: application/pdf not supported by this agy version]" },
+    ]);
   });
 
   it("exit_rejects_inflight", async () => {

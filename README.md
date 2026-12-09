@@ -53,6 +53,8 @@ An [OpenCode](https://opencode.ai/) plugin for the Antigravity CLI (`agy`). It s
 
 The provider starts `agy acp --agent opencode` (one process per OpenCode session, no shell) and exposes agy's models in OpenCode. OpenCode keeps ownership of tools: they are presented to agy through a local MCP bridge (127.0.0.1, random port, per-process bearer token) served by an agy plugin named `opencode-bridge`, so file edits and commands still run inside OpenCode with OpenCode's permission prompts. Model ids carry the thinking level (for example `gemini-4-neon-low`), so models have no variants. The model list comes from `agy models` shortly after startup and refreshes when agy reports a different list at session start. If `agy models` fails later, the provider keeps the last list that worked for the current account; if agy is missing, too old, or has never answered for that account, the provider lists no models.
 
+Attachments: images, audio, video and PDF files are sent to agy inline. agy advertises which of them it accepts at startup; an attachment agy does not accept, a URL attachment or another file type is replaced by a short text note. agy rejects malformed or oversized media; the provider reports this as an error and does not retry.
+
 ### Authentication
 
 Pick a method when connecting the `google-agy-acp` provider:
