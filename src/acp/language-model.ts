@@ -161,8 +161,7 @@ function failedCallsNudge(turn: LiveTurn, result: PromptResult): AcpContentBlock
     type: "text",
     text:
       `agy ended your turn after these built-in calls failed: ${[...new Set(failed)].join(", ")}. ` +
-      "Continue the task. The built-in read_file only works inside the workspace; to read any other path, " +
-      "use the OpenCode read tool through call_mcp_tool.",
+      "Continue the task. To read a file, use the OpenCode read tool through call_mcp_tool.",
   };
 }
 

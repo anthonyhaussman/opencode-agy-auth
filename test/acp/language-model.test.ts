@@ -842,8 +842,9 @@ describe("AgyAcpLanguageModel", () => {
     const prompts = h.recv("session/prompt");
     expect(prompts).toHaveLength(2);
     const nudge = JSON.stringify(prompts[1].message.params.prompt);
-    expect(nudge).toContain("read_file");
-    expect(nudge).toContain("OpenCode read tool");
+    expect(nudge).toContain("list_resources");
+    expect(nudge).toContain("use the OpenCode read tool through call_mcp_tool");
+    expect(nudge).not.toContain("only works inside the workspace");
     const results = parts.filter((p) => p.type === "tool-result") as any[];
     expect(results.map((r) => r.toolCallId)).toEqual(["r1", "r2"]);
   });
