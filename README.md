@@ -28,7 +28,11 @@ An [OpenCode](https://opencode.ai/) plugin for the Antigravity CLI (`agy`). It s
    ```
 
 2. **Verify the `agy` CLI**:
-   Run `agy --version` and confirm version `1.5.10` or newer. If `agy` is not on your `PATH`, set `OPENCODE_AGY_PATH` to the binary path.
+   Run `agy --version` and confirm version `1.5.10` or newer. If `agy` is not on your `PATH`, configure `OPENCODE_AGY_PATH` on OpenCode's background service:
+   ```bash
+   opencode service set env OPENCODE_AGY_PATH /path/to/agy
+   ```
+   When running without the shared background service, pass `OPENCODE_AGY_PATH=/path/to/agy` directly with `opencode --standalone`.
 
 3. **Connect the provider**:
    From the CLI, run:
@@ -38,7 +42,7 @@ An [OpenCode](https://opencode.ai/) plugin for the Antigravity CLI (`agy`). It s
    You can also run `opencode auth login` without arguments and select **Antigravity CLI (ACP)**, or run `/connect` in the OpenCode TUI and select **Antigravity CLI (ACP)**. Next, pick an authentication method (see [Authentication](#authentication)).
 
 4. **Choose a model**:
-   Run `/models` in the TUI or `opencode models` from the CLI. Available models appear under **Antigravity CLI (ACP)**.
+   Run `/models` in the TUI and select a model under **Antigravity CLI (ACP)**. From the CLI, run `opencode models` to list available `google-agy-acp/<model>` IDs, then pass one with `opencode run --model google-agy-acp/<model>` or set `"model"` in `opencode.json`.
 
 ## Requirements
 
