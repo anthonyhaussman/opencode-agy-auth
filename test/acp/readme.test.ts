@@ -42,4 +42,28 @@ describe("README", () => {
     expect(readme).not.toContain("has no disposer");
     expect(readme).toContain("cleanup disposer");
   });
+
+  it("documents installation, provider connection, and model selection", () => {
+    for (const needle of [
+      "opencode plugin add @anthonyhaussman/opencode-agy-auth",
+      "@anthonyhaussman/opencode-agy-auth@latest",
+      "opencode plugin list",
+      "opencode plugin update",
+      "agy --version",
+      "opencode auth login google-agy-acp",
+      "/connect",
+      "Antigravity CLI (ACP)",
+      "/models",
+      "opencode models",
+    ]) {
+      expect(readme, needle).toContain(needle);
+    }
+  });
+
+  it("uses OpenCode v2 plugins config key and CLI pre-release install", () => {
+    expect(readme).toContain('"plugins"');
+    expect(readme).not.toMatch(/"plugin"\s*:/);
+    expect(readme).toContain("opencode plugin add @anthonyhaussman/opencode-agy-auth@alpha");
+    expect(readme).not.toContain("npm install @anthonyhaussman/opencode-agy-auth");
+  });
 });

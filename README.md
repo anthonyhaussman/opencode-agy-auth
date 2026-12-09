@@ -10,16 +10,35 @@ An [OpenCode](https://opencode.ai/) plugin for the Antigravity CLI (`agy`). It s
 
 ## Installation
 
-Add the plugin to your OpenCode configuration (`opencode.json` in your project, or `~/.config/opencode/opencode.json`):
+1. **Install the plugin**:
+   Run the OpenCode CLI to install the package and add it to your global configuration:
+   ```bash
+   opencode plugin add @anthonyhaussman/opencode-agy-auth
+   ```
+   A bare package name stays on the installed version until you run `opencode plugin update`. To enable automatic updates on startup and every 24 hours, install `@anthonyhaussman/opencode-agy-auth@latest` instead.
 
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugin": ["@anthonyhaussman/opencode-agy-auth"]
-}
-```
+   Verify that `google-agy` appears in `opencode plugin list`. If an older cached version or a previously removed provider persists, run `opencode service restart`.
 
-Then connect the `google-agy-acp` provider in OpenCode and pick an authentication method (see below).
+   To configure the plugin manually instead of using the CLI, add it to `opencode.json` in your project or to `~/.config/opencode/opencode.json`:
+   ```json
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "plugins": ["@anthonyhaussman/opencode-agy-auth"]
+   }
+   ```
+
+2. **Verify the `agy` CLI**:
+   Run `agy --version` and confirm version `1.5.10` or newer. If `agy` is not on your `PATH`, set `OPENCODE_AGY_PATH` to the binary path.
+
+3. **Connect the provider**:
+   From the CLI, run:
+   ```bash
+   opencode auth login google-agy-acp
+   ```
+   You can also run `opencode auth login` without arguments and select **Antigravity CLI (ACP)**, or run `/connect` in the OpenCode TUI and select **Antigravity CLI (ACP)**. Next, pick an authentication method (see [Authentication](#authentication)).
+
+4. **Choose a model**:
+   Run `/models` in the TUI or `opencode models` from the CLI. Available models appear under **Antigravity CLI (ACP)**.
 
 ## Requirements
 
@@ -82,7 +101,7 @@ To test and develop the plugin locally with OpenCode before publishing:
    ```json
    {
      "$schema": "https://opencode.ai/config.json",
-     "plugin": ["/absolute/path/to/opencode-agy-auth"]
+     "plugins": ["/absolute/path/to/opencode-agy-auth"]
    }
    ```
    *Note: OpenCode also supports dropping plugin files directly into the `.opencode/plugins/` folder in your project.*
@@ -92,17 +111,18 @@ To test and develop the plugin locally with OpenCode before publishing:
 
 ## Pre-release Channel
 
-To test bleeding-edge features or upcoming changes before official releases, configure the `@alpha` distribution tag:
+To test bleeding-edge features or upcoming changes before official releases, install the `@alpha` distribution tag:
 
 ```bash
-npm install @anthonyhaussman/opencode-agy-auth@alpha
+opencode plugin add @anthonyhaussman/opencode-agy-auth@alpha
 ```
 
 Or configure it directly in your `opencode.json`:
 
 ```json
 {
-  "plugin": ["@anthonyhaussman/opencode-agy-auth@alpha"]
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["@anthonyhaussman/opencode-agy-auth@alpha"]
 }
 ```
 
