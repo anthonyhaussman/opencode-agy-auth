@@ -238,10 +238,12 @@ export function mapUsage(u?: AcpUsage): LanguageModelV3Usage {
   const cacheWrite = u?.cachedWriteTokens;
   const out = u?.outputTokens;
   const thought = u?.thoughtTokens;
+  // agy reports inputTokens as non-cached input (totalTokens = input + cachedRead + cachedWrite + output).
+  const hasInput = input !== undefined || cacheRead !== undefined || cacheWrite !== undefined;
   return {
     inputTokens: {
-      total: input,
-      noCache: input === undefined ? undefined : Math.max(0, input - (cacheRead ?? 0) - (cacheWrite ?? 0)),
+      total: hasInput ? (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) : undefined,
+      noCache: input,
       cacheRead,
       cacheWrite,
     },

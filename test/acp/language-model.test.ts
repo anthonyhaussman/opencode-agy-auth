@@ -251,7 +251,236 @@ describe("AgyAcpLanguageModel", () => {
     const f = finishOf(parts);
     expect(f.finishReason.unified).toBe("tool-calls");
     expect(f.usage.inputTokens.total).toBe(4321);
+    expect(f.usage.inputTokens.noCache).toBe(4321);
+    expect(f.usage.inputTokens.cacheRead).toBeUndefined();
     expect(f.usage.outputTokens.total).toBeUndefined();
+  });
+
+  it("reconciles multi-step tool-call usage against cumulative PromptResult.usage", async () => {
+    const usageUpdate = (used: number) => ({
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used, size: 1048576 } },
+    });
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [usageUpdate(5000)],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        rounds: [
+          { notify: [usageUpdate(6200)], callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" } },
+          { notify: [usageUpdate(7000), chunk("done")] },
+        ],
+        reply: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 7000,
+            cachedReadTokens: 11200,
+            cachedWriteTokens: 0,
+            outputTokens: 300,
+            thoughtTokens: 100,
+            totalTokens: 18500,
+          },
+        },
+      },
+    ]);
+    const h1 = [user("read a and b")];
+    const s1 = finishOf(await run(h, opts(h1, { tools: [READ_TOOL] })));
+    expect(s1.finishReason.unified).toBe("tool-calls");
+    expect(s1.usage.inputTokens).toEqual({ total: 5000, noCache: 5000, cacheRead: undefined, cacheWrite: undefined });
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const s2 = finishOf(await run(h, opts(h2, { tools: [READ_TOOL] })));
+    expect(s2.finishReason.unified).toBe("tool-calls");
+    expect(s2.usage.inputTokens).toEqual({ total: 6200, noCache: 1200, cacheRead: 5000, cacheWrite: undefined });
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const s3 = finishOf(await run(h, opts(h3, { tools: [READ_TOOL] })));
+    expect(s3.finishReason.unified).toBe("stop");
+    expect(s3.usage.inputTokens).toEqual({ total: 7000, noCache: 800, cacheRead: 6200, cacheWrite: 0 });
+    expect(s3.usage.outputTokens).toEqual({ total: 300, text: 200, reasoning: 100 });
+  });
+
+  it("emits empty usage for subsequent tool calls in the same parallel batch without a new usage_update", async () => {
+    const usageUpdate = (used: number) => ({
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used, size: 1048576 } },
+    });
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [usageUpdate(5000)],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        rounds: [
+          { callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" } },
+          { notify: [usageUpdate(6000), chunk("done")] },
+        ],
+        reply: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 6000, cachedReadTokens: 5000, outputTokens: 100, totalTokens: 11100 },
+        },
+      },
+    ]);
+    const h1 = [user("read a and b")];
+    const s1 = finishOf(await run(h, opts(h1, { tools: [READ_TOOL] })));
+    expect(s1.usage.inputTokens).toEqual({ total: 5000, noCache: 5000, cacheRead: undefined, cacheWrite: undefined });
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const s2 = finishOf(await run(h, opts(h2, { tools: [READ_TOOL] })));
+    expect(s2.finishReason.unified).toBe("tool-calls");
+    expect(s2.usage.inputTokens).toEqual({
+      total: undefined,
+      noCache: undefined,
+      cacheRead: undefined,
+      cacheWrite: undefined,
+    });
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const s3 = finishOf(await run(h, opts(h3, { tools: [READ_TOOL] })));
+    expect(s3.finishReason.unified).toBe("stop");
+    expect(s3.usage.inputTokens).toEqual({ total: 6000, noCache: 1000, cacheRead: 5000, cacheWrite: undefined });
+  });
+
+  it("carries warm context across turns within cache TTL and resets to cold after TTL expires", async () => {
+    const usageUpdate = (used: number) => ({
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used, size: 1048576 } },
+    });
+    let clock = 1_000_000;
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(4000), chunk("hi")],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 4000, cachedReadTokens: 0, outputTokens: 50 } },
+        },
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(4800)],
+          callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+          rounds: [{ notify: [usageUpdate(5200), chunk("ok")] }],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 1200, cachedReadTokens: 8800, outputTokens: 60 } },
+        },
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(6000)],
+          callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" },
+          rounds: [{ notify: [usageUpdate(6500), chunk("fresh")] }],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 6500, cachedReadTokens: 6000, outputTokens: 40 } },
+        },
+      ],
+      { deps: { now: () => clock } },
+    );
+
+    const turn1 = [user("hello")];
+    const f1 = finishOf(await run(h, opts(turn1, { tools: [READ_TOOL] })));
+    expect(f1.usage.inputTokens).toEqual({ total: 4000, noCache: 4000, cacheRead: 0, cacheWrite: undefined });
+
+    // 1 minute later: still warm -> attributes 4000 cacheRead on step 1
+    clock += 60_000;
+    const turn2a = [...turn1, { role: "assistant" as const, content: [{ type: "text" as const, text: "hi" }] }, user("next")];
+    const f2a = finishOf(await run(h, opts(turn2a, { tools: [READ_TOOL] })));
+    expect(f2a.usage.inputTokens).toEqual({ total: 4800, noCache: 800, cacheRead: 4000, cacheWrite: undefined });
+
+    const turn2b = [...turn2a, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const f2b = finishOf(await run(h, opts(turn2b, { tools: [READ_TOOL] })));
+    expect(f2b.usage.inputTokens).toEqual({ total: 5200, noCache: 400, cacheRead: 4800, cacheWrite: undefined });
+
+    // >5 minutes later: cache TTL expired -> step 1 assumes cold
+    clock += 300_001;
+    const turn3a = [...turn2b, { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] }, user("later")];
+    const f3a = finishOf(await run(h, opts(turn3a, { tools: [READ_TOOL] })));
+    expect(f3a.usage.inputTokens).toEqual({ total: 6000, noCache: 6000, cacheRead: undefined, cacheWrite: undefined });
+
+    const turn3b = [...turn3a, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const f3b = finishOf(await run(h, opts(turn3b, { tools: [READ_TOOL] })));
+    expect(f3b.usage.inputTokens).toEqual({ total: 6500, noCache: 500, cacheRead: 6000, cacheWrite: undefined });
+  });
+
+  it("clamps final residual usage to zero when intermediate step attribution overshoots PromptResult.usage", async () => {
+    const usageUpdate = (used: number) => ({
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used, size: 1048576 } },
+    });
+    let clock = 1_000_000;
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(5000), chunk("hi")],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 5000, cachedReadTokens: 0, outputTokens: 20 } },
+        },
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(5500)],
+          callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+          rounds: [{ notify: [usageUpdate(5600), chunk("done")] }],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 400, cachedReadTokens: 1000, outputTokens: 50 } },
+        },
+      ],
+      { deps: { now: () => clock } },
+    );
+
+    const turn1 = [user("hello")];
+    await run(h, opts(turn1, { tools: [READ_TOOL] }));
+    clock += 10_000;
+    const turn2a = [...turn1, { role: "assistant" as const, content: [{ type: "text" as const, text: "hi" }] }, user("next")];
+    const f2a = finishOf(await run(h, opts(turn2a, { tools: [READ_TOOL] })));
+    expect(f2a.usage.inputTokens).toEqual({ total: 5500, noCache: 500, cacheRead: 5000, cacheWrite: undefined });
+
+    const turn2b = [...turn2a, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const f2b = finishOf(await run(h, opts(turn2b, { tools: [READ_TOOL] })));
+    expect(f2b.usage.inputTokens).toEqual({ total: 0, noCache: 0, cacheRead: 0, cacheWrite: undefined });
+    expect(f2b.usage.outputTokens.total).toBe(50);
+  });
+
+  it("resets cached context prior when session resets after history rewrite", async () => {
+    const usageUpdate = (used: number, sessionId = "s1") => ({
+      method: "session/update",
+      params: { sessionId, update: { sessionUpdate: "usage_update", used, size: 1048576 } },
+    });
+    let clock = 1_000_000;
+    const h = harness(
+      [
+        INIT,
+        AUTH,
+        NEW,
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(5000, "s1"), chunk("hi")],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 5000, cachedReadTokens: 0, outputTokens: 20 } },
+        },
+        CLOSE,
+        { expect: "session/new", reply: { sessionId: "s2", models: { availableModels: MODELS, currentModelId: "m1" } } },
+        {
+          expect: "session/prompt",
+          notify: [usageUpdate(6000, "s2")],
+          callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+          rounds: [{ notify: [usageUpdate(6500, "s2"), chunk("fresh")] }],
+          reply: { stopReason: "end_turn", usage: { inputTokens: 6500, cachedReadTokens: 6000, outputTokens: 30 } },
+        },
+      ],
+      { deps: { now: () => clock } },
+    );
+
+    const turn1 = [system("sys-1"), user("hello")];
+    await run(h, opts(turn1, { tools: [READ_TOOL] }));
+    clock += 10_000;
+    // History rewritten (e.g. compaction) with same fingerprint -> closeSession + session/new -> must start cold
+    const turn2 = [system("sys-1"), user("compacted summary")];
+    const f2 = finishOf(await run(h, opts(turn2, { tools: [READ_TOOL] })));
+    expect(f2.usage.inputTokens).toEqual({ total: 6000, noCache: 6000, cacheRead: undefined, cacheWrite: undefined });
   });
 
   it("bridge_tool_round_trip", async () => {

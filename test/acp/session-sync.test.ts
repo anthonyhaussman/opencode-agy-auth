@@ -201,6 +201,17 @@ describe("renderCheckpoint / renderToolIndex", () => {
     expect(out).toContain("- compress(topic: string, content: [{startId: string, endId: string}]): Collapse a range.");
     expect(out).toContain("Arguments");
   });
+
+  it("tool index sorts tools by name for a deterministic prompt prefix", () => {
+    const a = { name: "alpha", description: "A", inputSchema: {} };
+    const b = { name: "beta", description: "B", inputSchema: {} };
+    const c = { name: "gamma", description: "G", inputSchema: {} };
+    const out1 = renderToolIndex([c, a, b]);
+    const out2 = renderToolIndex([b, c, a]);
+    expect(out1).toBe(out2);
+    expect(out1.indexOf("- alpha:")).toBeLessThan(out1.indexOf("- beta:"));
+    expect(out1.indexOf("- beta:")).toBeLessThan(out1.indexOf("- gamma:"));
+  });
 });
 
 describe("decideSync", () => {
