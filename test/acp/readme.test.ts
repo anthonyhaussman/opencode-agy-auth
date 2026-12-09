@@ -29,6 +29,8 @@ describe("README", () => {
       "google-agy-acp",
       "170 s",
       "5 minutes",
+      "toolTimeout",
+      "OPENCODE_AGY_TOOL_TIMEOUT_MS",
     ]) {
       expect(readme, needle).toContain(needle);
     }

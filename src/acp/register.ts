@@ -1,7 +1,15 @@
 import type { OpenCodeV2PluginContext, OpenCodeV2Registration, PluginClient } from "./types";
 import { createAgyPluginInstaller } from "./agy-plugin";
 import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
-import { AGY_ACP_PROVIDER_ID, KIND_HEADER, MODELS_STARTUP_WAIT_MS, SESSION_HEADER } from "./constants";
+import {
+  AGY_ACP_PROVIDER_ID,
+  AGY_TOOL_TIMEOUT_ENV,
+  KIND_HEADER,
+  MODELS_STARTUP_WAIT_MS,
+  SESSION_HEADER,
+} from "./constants";
+import { createAgyDebugLog } from "./debug";
+import { resolveSoftTimeoutMs } from "./tool-timeout";
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
 import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
@@ -345,7 +353,21 @@ export async function registerAgyAcpProvider(
     track(
       await ctx.aisdk?.hook("sdk", (event: any) => {
         if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
-        event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, deps) };
+        const options: Record<string, unknown> | undefined = event?.options;
+        const timeout = resolveSoftTimeoutMs(options, env);
+        const debug = createAgyDebugLog(env);
+        if (debug) {
+          const final = `source=${timeout.source} ms=${timeout.ms}`;
+          if (options?.toolTimeout !== undefined && timeout.source !== "option") {
+            debug("tool-timeout", `ignored invalid toolTimeout ${final}`);
+          } else if (timeout.source === "default" && env[AGY_TOOL_TIMEOUT_ENV] !== undefined) {
+            debug("tool-timeout", `ignored invalid ${AGY_TOOL_TIMEOUT_ENV} ${final}`);
+          } else if (timeout.clamped) {
+            debug("tool-timeout", `clamped ${final}`);
+          }
+        }
+        const modelDeps: AgyAcpDeps = { ...deps, softTimeoutMs: timeout.ms };
+        event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, modelDeps) };
       }),
     );
 

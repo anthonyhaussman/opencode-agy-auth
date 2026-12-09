@@ -460,3 +460,11 @@ Date: 2026-12-09. OpenCode 2.5.0. Audited through ACP and CLI JSON outputs (no d
 - MCP wait limit: a blocked bridge `tools/call` failed `180.00 s` after the claim with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s (bridge soft-reply stays 170 s). The probe must wait for the bridge client (`waitForClient`) before `session/prompt`, as `src/acp/live-session.ts` does; otherwise the model reports `call_mcp_tool` as unavailable.
 - antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `138.11 s`; `tools.opencode.sessionMove` succeeds in `4.25 s`. README note stays unchanged.
 - `MIN_AGY_VERSION` stays `1.5.10`: older agy versions advertise no `promptCapabilities`, so the provider sends them text notes instead of audio, video, and PDF blocks.
+
+## Configurable bridge tool timeout (agy 1.5.27, issue #251)
+
+Date: 2026-12-09. OpenCode 2.5.0.
+
+- agy MCP timeout: no `mcp_config.json` key changes agy's 180 s MCP call limit. `callToolTimeout` appears in the agy binary only as a Go method name (`McpClientSessionInstance.callToolTimeout`), and the agy MCP docs list no timeout field. A workspace plugin MCP server with a 30 s `sleep` tool, configured with `timeout: 5`, then `timeout_ms`, `callToolTimeout`, `toolTimeout`, and `timeout` all set to `5000`, still returned after about 30 s in every run. The bridge soft-reply therefore stays capped at 170 s.
+- Provider options: OpenCode passes provider config to the aisdk `sdk` hook as `event.options`. The v2 config `providers["google-agy-acp"].request.body.toolTimeout` and the v1 config `provider["google-agy-acp"].options.toolTimeout` both arrive there.
+- Provider change: `resolveSoftTimeoutMs` in `src/acp/tool-timeout.ts` reads `toolTimeout` (ms) from the provider options, then `OPENCODE_AGY_TOOL_TIMEOUT_MS`, else the 170 s default, clamped to 1-170 s. The knob can only shorten the wait before the bridge returns "Still running...".

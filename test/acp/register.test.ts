@@ -752,6 +752,52 @@ describe("registerAgyAcpProvider: aisdk and session hooks", () => {
     expect(model.modelId).toBe("gemini-3.8-flash-high");
   });
 
+  it("passes the toolTimeout provider option to the language model", async () => {
+    const { ctx, rec } = fakeCtx();
+    await register(ctx, { env: { OPENCODE_AGY_TOOL_TIMEOUT_MS: "7000" } });
+    const ev = await rec.sdk({
+      model: { id: "m", providerID: AGY_ACP_PROVIDER_ID },
+      package: "x",
+      options: { toolTimeout: 5_000 },
+    });
+    expect((ev.sdk.languageModel("m") as any).deps.softTimeoutMs).toBe(5_000);
+  });
+
+  it("falls back to OPENCODE_AGY_TOOL_TIMEOUT_MS when the option is unset", async () => {
+    const { ctx, rec } = fakeCtx();
+    await register(ctx, { env: { OPENCODE_AGY_TOOL_TIMEOUT_MS: "7000" } });
+    expect((((await languageModel(rec)) as any).deps.softTimeoutMs)).toBe(7_000);
+  });
+
+  it("keeps the 170 s default when nothing is configured", async () => {
+    const { ctx, rec } = fakeCtx();
+    await register(ctx, { env: {} });
+    expect((((await languageModel(rec)) as any).deps.softTimeoutMs)).toBe(170_000);
+  });
+
+  it("logs a debug line when the tool timeout is clamped or invalid", async () => {
+    const file = path.join(dir, "timeout-debug.log");
+    const { ctx, rec } = fakeCtx();
+    await register(ctx, { env: { AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file } });
+    await rec.sdk({ model: { id: "m", providerID: AGY_ACP_PROVIDER_ID }, package: "x", options: { toolTimeout: 999_999 } });
+    await rec.sdk({ model: { id: "m", providerID: AGY_ACP_PROVIDER_ID }, package: "x", options: { toolTimeout: "abc" } });
+    await rec.sdk({ model: { id: "m", providerID: AGY_ACP_PROVIDER_ID }, package: "x", options: { toolTimeout: 60_000 } });
+    const lines = readFileSync(file, "utf8").split("\n").filter((l) => l.includes("tool-timeout"));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/clamped source=option ms=170000/);
+    expect(lines[1]).toMatch(/ignored invalid toolTimeout source=default ms=170000/);
+  });
+
+  it("logs a debug line when OPENCODE_AGY_TOOL_TIMEOUT_MS is invalid", async () => {
+    const file = path.join(dir, "timeout-env-debug.log");
+    const { ctx, rec } = fakeCtx();
+    await register(ctx, {
+      env: { AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file, OPENCODE_AGY_TOOL_TIMEOUT_MS: "abc" },
+    });
+    expect((((await languageModel(rec)) as any).deps.softTimeoutMs)).toBe(170_000);
+    expect(readFileSync(file, "utf8")).toMatch(/tool-timeout ignored invalid OPENCODE_AGY_TOOL_TIMEOUT_MS source=default ms=170000/);
+  });
+
   it("stamps session and kind headers on model.request for this provider only", async () => {
     const { ctx, rec } = fakeCtx();
     await register(ctx);
