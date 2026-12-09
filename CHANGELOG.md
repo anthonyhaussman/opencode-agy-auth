@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.5.27](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.26...1.5.27) (2026-12-09)
+
+
+### Features
+
+* **acp:** send audio, video and PDF attachments ([d64a3c5](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d64a3c5928f5b55f5665615e69d61c9bd9b13757))
+* **agy:** bump agy CLI to v1.5.27 ([bee68ea](https://github.com/anthonyhaussman/opencode-agy-auth/commit/bee68ea4474df26b2477ddcd3bafdf85630b722d))
+
+
+### Documentation
+
+* **readme:** add plugin install and provider connection guide ([d2ea53f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d2ea53f7105f05236ee74e4e33592d8179d0f303))
+* **readme:** clarify service env and CLI models ([3765b40](https://github.com/anthonyhaussman/opencode-agy-auth/commit/3765b4033cb86f4c5f517008ce003ba7b990b28f))
+
 ## [1.5.26](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.18...1.5.26) (2026-12-08)
 
 
