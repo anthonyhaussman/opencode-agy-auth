@@ -66,4 +66,11 @@ describe("README", () => {
     expect(readme).toContain("opencode plugin add @anthonyhaussman/opencode-agy-auth@alpha");
     expect(readme).not.toContain("npm install @anthonyhaussman/opencode-agy-auth");
   });
+
+  it("documents background service env and CLI model listing", () => {
+    expect(readme).toContain("opencode service set env OPENCODE_AGY_PATH");
+    expect(readme).toContain("--standalone");
+    expect(readme).toMatch(/`opencode models`[^\n]*`google-agy-acp\/<model>`/);
+    expect(readme).toContain("opencode run --model");
+  });
 });
