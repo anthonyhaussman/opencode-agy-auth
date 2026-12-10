@@ -15,6 +15,13 @@ export interface SessionRecord {
   messageHashes: string[];
   interrupted: boolean;
   pendingTurn?: boolean;
+  /**
+   * When `pendingTurn` is true and trailing user steering blocks were deferred in memory
+   * (not yet sent to agy), the index in `messageHashes` where those deferred messages begin.
+   * On process restart (`session/resume`), catch-up starts from this index so deferred
+   * steering is replayed instead of dropped.
+   */
+  deferredFromIndex?: number;
   updatedAt: number;
 }
 
@@ -439,6 +446,13 @@ export type SyncDecision =
       toolResults: Array<{ toolCallId: string; outcome: ToolOutcome }>;
     };
 
+export function trailingUserStartIndex(prompt: LanguageModelV3Prompt): number | undefined {
+  const msgs = prompt.filter((m) => m.role !== "system");
+  let i = msgs.length;
+  while (i > 0 && msgs[i - 1]!.role === "user") i--;
+  return i < msgs.length ? i : undefined;
+}
+
 function textBlocksBytes(blocks: AcpContentBlock[]): number {
   let total = 0;
   let count = 0;
@@ -476,6 +490,25 @@ function toolResultsOf(msgs: LanguageModelV3Message[]) {
     }
   }
   return results;
+}
+
+export function canResumeSession(
+  record: SessionRecord | undefined,
+  prompt: LanguageModelV3Prompt,
+  fingerprint: string,
+): boolean {
+  if (!record || record.fingerprint !== fingerprint || record.messageHashes.length === 0) return false;
+  const msgs = prompt.filter((m) => m.role !== "system");
+  const hashes = record.messageHashes;
+  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
+  if (record.interrupted || record.pendingTurn) {
+    const startIdx =
+      record.pendingTurn && record.deferredFromIndex !== undefined
+        ? Math.min(record.deferredFromIndex, hashes.length)
+        : hashes.length;
+    if (msgs.length <= startIdx) return false;
+  }
+  return true;
 }
 
 export function decideSync(

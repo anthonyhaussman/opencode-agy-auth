@@ -6,12 +6,14 @@ import { describe, expect, it } from "vitest";
 import { MAX_PROMPT_BYTES } from "../../src/acp/constants";
 import {
   SessionStore,
+  canResumeSession,
   decideForkDelta,
   decideSync,
   fingerprintOf,
   hashMessage,
   renderCheckpoint,
   renderToolIndex,
+  trailingUserStartIndex,
   type SessionRecord,
 } from "../../src/acp/session-sync";
 
@@ -771,6 +773,43 @@ describe("SessionStore", () => {
 
   it("uses default path", () => {
     expect(new SessionStore().filePath.endsWith("sessions.json")).toBe(true);
+  });
+});
+
+describe("canResumeSession", () => {
+  const hist = [user("q1"), asst("a1")];
+
+  it("allows resuming clean, interrupted, and pendingTurn records when prefix matches and delta exists", () => {
+    const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    expect(canResumeSession(rec(hist), next, "fp")).toBe(true);
+    expect(canResumeSession(rec(hist, { interrupted: true }), next, "fp")).toBe(true);
+    expect(canResumeSession(rec(hist, { pendingTurn: true }), next, "fp")).toBe(true);
+  });
+
+  it("allows resuming pendingTurn with deferredFromIndex even when no newer messages were appended", () => {
+    const prompt: LanguageModelV3Prompt = [sys, ...hist, user("steer")];
+    const r = rec([...hist, user("steer")], { pendingTurn: true, deferredFromIndex: 2 });
+    expect(canResumeSession(r, prompt, "fp")).toBe(true);
+  });
+
+  it("rejects missing, empty, mismatched fingerprint, diverged prefix, or empty catch-up delta", () => {
+    const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    expect(canResumeSession(undefined, next, "fp")).toBe(false);
+    expect(canResumeSession(rec([]), next, "fp")).toBe(false);
+    expect(canResumeSession(rec(hist), next, "other-fp")).toBe(false);
+    // Undo / rewind shorter than stored prefix cannot resume the old session.
+    expect(canResumeSession(rec(hist), [sys, user("q1")], "fp")).toBe(false);
+    // Interrupted or pendingTurn with nothing after prefix would produce an empty catch-up block.
+    expect(canResumeSession(rec(hist, { interrupted: true }), [sys, ...hist], "fp")).toBe(false);
+    expect(canResumeSession(rec(hist, { pendingTurn: true }), [sys, ...hist], "fp")).toBe(false);
+  });
+});
+
+describe("trailingUserStartIndex", () => {
+  it("returns the index of trailing non-system user messages or undefined", () => {
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), user("steer 1")])).toBe(2);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), user("steer 1"), user("steer 2")])).toBe(2);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b")])).toBeUndefined();
   });
 });
 

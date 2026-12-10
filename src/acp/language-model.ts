@@ -23,11 +23,13 @@ import type { AcpContentBlock, PromptResult } from "./process";
 import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
 import {
+  canResumeSession,
   decideForkDelta,
   decideSync,
   fingerprintOf,
   hashMessage,
   renderToolIndex,
+  trailingUserStartIndex,
   type SessionRecord,
   type SyncDecision,
 } from "./session-sync";
@@ -338,11 +340,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
       const record = await deps.store.get(key);
-      // Resume only a cleanly finished agy session: an interrupted or paused tool-call turn cannot be resumed.
-      const resumeId =
-        record?.fingerprint === fingerprint && !record.interrupted && !record.pendingTurn
-          ? record.agySessionId
-          : undefined;
+      // Resume the stored agy session when config and history prefix match (including after an
+      // interrupted or mid-tool-call turn so prompt cache survives process restarts).
+      const resumeId = canResumeSession(record, o.prompt, fingerprint) ? record!.agySessionId : undefined;
       // On the first turn of an OpenCode forked session, fork the parent's clean agy session
       // only when its stored messages are an exact prefix of this prompt (tip fork).
       let forkParent: SessionRecord | undefined;
@@ -381,11 +381,23 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       }
       // A new process holds no history unless it resumed or forked an agy session: replay everything
       // (unless the config changed, which decideSync reports).
+      // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
+      // (live.pending is empty), so force catch-up from any unsent deferred steering onward.
+      const resumedRecord =
+        created && live.resumed && record?.pendingTurn
+          ? {
+              ...record,
+              interrupted: true,
+              ...(record.deferredFromIndex !== undefined
+                ? { messageHashes: record.messageHashes.slice(0, record.deferredFromIndex) }
+                : {}),
+            }
+          : record;
       const syncRecord = forkedParent
         ? forkedParent
         : created && !live.resumed && record?.fingerprint === fingerprint
           ? undefined
-          : record;
+          : resumedRecord;
       const decision = decideSync(syncRecord, o.prompt, fingerprint);
       if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
@@ -597,7 +609,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     let nudged = false;
     const resumedTurn = live.turn;
     if (resumedTurn) {
-      const driven = await this.drive(o, live, resumedTurn, out);
+      const deferredFromIndex =
+        pendingBlocks.length > 0 ? (live.record?.deferredFromIndex ?? trailingUserStartIndex(o.prompt)) : undefined;
+      const driven = await this.drive(o, live, resumedTurn, out, deferredFromIndex);
       if (driven.kind !== "settled") {
         if (driven.kind === "tool-calls" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
         else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
@@ -682,6 +696,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     live: LiveSession,
     turn: LiveTurn,
     out: Out,
+    deferredFromIndex?: number,
   ): Promise<DriveResult> {
     turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
     out.onCancel = () => turn.signal.fire();
@@ -691,7 +706,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
       turn.answered = false;
-      await this.writeRecord(live, o, true);
+      await this.writeRecord(live, o, true, deferredFromIndex);
       // agy reports cumulative PromptResult.usage only at turn end; attribute each LLM round's
       // usage_update once and reconcile the residual when the turn settles.
       const usage = live.takeStepUsage(turn);
@@ -775,7 +790,12 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     turn.signal.fire();
   }
 
-  private async writeRecord(live: LiveSession, o: LanguageModelV3CallOptions, pendingTurn = false): Promise<void> {
+  private async writeRecord(
+    live: LiveSession,
+    o: LanguageModelV3CallOptions,
+    pendingTurn = false,
+    deferredFromIndex?: number,
+  ): Promise<void> {
     const key = live.config.key;
     if (key === undefined) return;
     live.record = {
@@ -785,6 +805,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       messageHashes: o.prompt.filter((m) => m.role !== "system").map(hashMessage),
       interrupted: false,
       ...(pendingTurn ? { pendingTurn: true } : {}),
+      ...(pendingTurn && deferredFromIndex !== undefined ? { deferredFromIndex } : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);
