@@ -423,19 +423,24 @@ export class LiveSession implements PoolEntry {
     const turn = this.turn;
     if (!turn) return;
     turn.parked.add(id);
-    const part = turn.pendingBridgeParts.get(id);
-    if (part) {
-      turn.pendingBridgeParts.delete(id);
-      turn.queue.push({ kind: "part", part, bridgeCallId: id });
-    }
+    this.flushParkedBridgeCalls(turn);
     turn.signal.fire();
   }
 
+  private flushParkedBridgeCalls(turn: LiveTurn): void {
+    for (const [id, part] of turn.pendingBridgeParts) {
+      if (!turn.parked.has(id)) break;
+      turn.pendingBridgeParts.delete(id);
+      turn.queue.push({ kind: "part", part, bridgeCallId: id });
+    }
+  }
+
   private dropUnparkedBridgeCall(turn: LiveTurn, id: string): void {
-    if (!turn.pendingBridgeParts.delete(id)) return;
+    if (turn.parked.has(id) || !turn.pendingBridgeParts.delete(id)) return;
     this.pending.drop(id);
     const i = this.callOrder.indexOf(id);
     if (i >= 0) this.callOrder.splice(i, 1);
+    this.flushParkedBridgeCalls(turn);
   }
 
   startTurn(blocks: AcpContentBlock[], idPrefix = ""): LiveTurn {
@@ -464,8 +469,10 @@ export class LiveSession implements PoolEntry {
         if (modelId) this.onContextLimit?.(modelId, contextSize);
       }
       const ev = turn.mapper.map(u);
-      if (ev.bridgeCall && this.config.sideCall) {
-        // Side calls have no bridge: never surface a bridge tool call to OpenCode.
+      const terminalOnArrival =
+        u.sessionUpdate === "tool_call" && (u.status === "failed" || u.status === "completed");
+      if (ev.bridgeCall && (this.config.sideCall || terminalOnArrival)) {
+        // Side calls have no bridge, and already-terminal tool_call updates will never park.
         ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
         ev.bridgeCall = undefined;
       }
@@ -476,11 +483,8 @@ export class LiveSession implements PoolEntry {
       for (const part of ev.parts) {
         const isBridge = part.type === "tool-call" && part.toolCallId === ev.bridgeCall?.callId;
         if (isBridge) {
-          if (turn.parked.has(part.toolCallId)) {
-            turn.queue.push({ kind: "part", part, bridgeCallId: part.toolCallId });
-          } else {
-            turn.pendingBridgeParts.set(part.toolCallId, part);
-          }
+          turn.pendingBridgeParts.set(part.toolCallId, part);
+          this.flushParkedBridgeCalls(turn);
         } else {
           turn.queue.push({ kind: "part", part });
         }
