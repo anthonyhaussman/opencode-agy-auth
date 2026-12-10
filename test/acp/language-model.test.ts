@@ -2598,8 +2598,8 @@ describe("AgyAcpLanguageModel", () => {
         [
           INIT,
           AUTH,
-          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
-          { expect: "session/prompt", notify: [chunk("replayed", "agent_message_chunk", "s2")], reply: END },
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("resumed")], reply: END },
         ],
       ],
     });
@@ -2612,8 +2612,10 @@ describe("AgyAcpLanguageModel", () => {
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
     expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+    expect((await h.deps.store.get("ses-1"))?.deferredFromIndex).toBe(3);
 
-    // Process dies while paused on tool-calls (pendingTurn: true): must NOT resume, must open fresh session and replay all history.
+    // Process dies while paused on tool-calls (pendingTurn: true) with deferred steering:
+    // resumes s1 to preserve prompt cache and replays catch-up from the deferred steering onward.
     await live.proc.dispose();
 
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
@@ -2621,17 +2623,101 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(third)).toEqual([]);
     expect(finishOf(third).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(2);
-    expect(h.recv("session/resume")).toHaveLength(0);
-    expect(h.recv("session/new")).toHaveLength(2);
+    expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(h.recv("session/new")).toHaveLength(1);
     const replay = promptTexts(h)[1]!;
     expect(replay).toHaveLength(1);
     expect(replay[0]).toContain("<conversation-checkpoint>");
     expect(replay[0]).toContain("steer 1");
     expect(replay[0]).toContain("file B");
+    expect(replay[0]).not.toContain("read a");
+    expect(replay[0]).not.toContain("file A");
     const finalRecord = await h.deps.store.get("ses-1");
-    expect(finalRecord?.agySessionId).toBe("s2");
+    expect(finalRecord?.agySessionId).toBe("s1");
     expect(finalRecord?.interrupted).toBe(false);
     expect(finalRecord?.pendingTurn).toBeUndefined();
+    expect(finalRecord?.deferredFromIndex).toBeUndefined();
+  });
+
+  it("resumes an interrupted session across process restart with delta catch-up", async () => {
+    const h = harness({
+      runs: [
+        [INIT, AUTH, NEW, PROMPT_OK],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("recovered")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("remember alpha")];
+    await run(h, opts(h1));
+    const live = h.deps.pool.get("ses-1")!;
+    const record = (await h.deps.store.get("ses-1"))!;
+    // Simulate a subsequent turn being aborted/interrupted before the agy process restarts.
+    await h.deps.store.set("ses-1", { ...record, interrupted: true });
+    await live.proc.dispose();
+
+    const h2 = [
+      ...h1,
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "a" }] },
+      user("follow up after interrupt"),
+    ];
+    const second = await run(h, opts(h2));
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(textOf(second)).toBe("recovered");
+    expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(h.recv("session/new")).toHaveLength(1);
+    const catchUp = promptTexts(h)[1]!;
+    expect(catchUp).toHaveLength(1);
+    expect(catchUp[0]).toContain("<conversation-checkpoint>");
+    expect(catchUp[0]).toContain("follow up after interrupt");
+    expect(catchUp[0]).not.toContain("remember alpha");
+    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(false);
+  });
+
+  it("falls back to a fresh session and full replay when resuming a pendingTurn session fails", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", error: { code: -32602, message: "unknown session" } },
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("replayed", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/new")).toHaveLength(2);
+    const replay = promptTexts(h)[1]!;
+    expect(replay[0]).toContain("<conversation-checkpoint>");
+    expect(replay[0]).toContain("read a");
+    expect(replay[0]).toContain("file A");
+    expect((await h.deps.store.get("ses-1"))?.agySessionId).toBe("s2");
   });
 
   it("clears pendingTurn once a tool-calls turn settles so idle restart still uses session/resume", async () => {
@@ -3642,19 +3728,26 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     await waitFor(() => claims(first.pending) >= 1);
     writeFileSync(
       path.join(h.dir, "scenario.json"),
-      JSON.stringify([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("fresh")], reply: END }]),
+      JSON.stringify([
+        INIT,
+        AUTH,
+        { expect: "session/resume", reply: { models: NEW.reply.models } },
+        { expect: "session/prompt", notify: [chunk("resumed")], reply: END },
+      ]),
     );
 
     const parts = await run(h, opts([...history, assistantCall("t1", { path: "a" }), user("never mind")], { tools: [READ_TOOL] }));
     expect(errorsOf(parts)).toEqual([]);
-    expect(textOf(parts)).toEqual(["fresh"]);
+    expect(textOf(parts)).toEqual(["resumed"]);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(h.recv("session/cancel")).toHaveLength(1);
     expect(first.dead).toBe(true);
     expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/resume")).toHaveLength(1);
     const replay = promptTexts(h)[1]!;
     expect(replay[0]).toContain("<conversation-checkpoint>");
-    expect(replay[1]).toBe("never mind");
+    expect(replay[0]).toContain("never mind");
+    expect(replay[0]).not.toContain("read a");
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("did not settle"));
   });
 

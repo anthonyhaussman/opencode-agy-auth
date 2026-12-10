@@ -226,4 +226,64 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       promptSpy.mockRestore();
     }
   });
+
+  it("resumes a pendingTurn MCP tool session across process restart and preserves cache", { timeout: 240_000 }, async () => {
+    const resumeSpy = vi.spyOn(AgyAcpProcess.prototype, "resumeSession");
+    try {
+      const { call, pool, store } = await setupModel();
+      const token = "cobalt-9182";
+      // Turn 1: establish session history and warm prompt cache.
+      const p1 = [user(`Remember the code ${token}. Reply only with stored.`)];
+      const r1 = await call("live-pending-resume", p1, [echoTool]);
+      expect(finishOf(r1).finishReason.unified).toBe("stop");
+      const r1Text = textOf(r1).trim();
+      const agySid = (await store.get("live-pending-resume"))?.agySessionId;
+      expect(agySid).toBeTruthy();
+
+      // Turn 2: trigger a real MCP bridge tool call so the session pauses in pendingTurn: true.
+      const p2: LanguageModelV3CallOptions["prompt"] = [
+        ...p1,
+        { role: "assistant", content: [{ type: "text", text: r1Text }] },
+        user("Call the echo tool with text 'quartz-5501' and wait for its result."),
+      ];
+      const r2 = await call("live-pending-resume", p2, [echoTool]);
+      const toolCall = r2.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
+      expect(toolCall?.toolName).toBe("echo");
+      expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
+      expect((await store.get("live-pending-resume"))?.pendingTurn).toBe(true);
+
+      // Kill the agy process while the MCP tool call is still paused in-flight.
+      await pool.get("live-pending-resume")!.proc.dispose();
+
+      // Turn 3: deliver the tool result after restart and ask for both the earlier code and tool output.
+      const input = typeof toolCall.input === "string" ? JSON.parse(toolCall.input) : toolCall.input;
+      const p3: LanguageModelV3CallOptions["prompt"] = [
+        ...p2,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: toolCall.toolCallId, toolName: "echo", input }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: toolCall.toolCallId,
+              toolName: "echo",
+              output: { type: "text", value: `ECHO:${input.text}` },
+            },
+          ],
+        },
+        user("Reply with both the code I asked you to remember earlier and the echo result."),
+      ];
+      const r3 = await call("live-pending-resume", p3, [echoTool]);
+      const finish3 = finishOf(r3);
+      expect(finish3.finishReason.unified).toBe("stop");
+      expect(textOf(r3)).toContain(token);
+      expect(textOf(r3)).toContain(input.text);
+      expect(resumeSpy).toHaveBeenCalledTimes(1);
+      expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
+      expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
+      expect((await store.get("live-pending-resume"))?.pendingTurn).toBeUndefined();
+    } finally {
+      resumeSpy.mockRestore();
+    }
+  });
 });
