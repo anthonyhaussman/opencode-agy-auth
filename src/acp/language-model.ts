@@ -828,13 +828,16 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     // (which loses `live.deferredBlocks`) falls back to full replay rather than dropping it.
     const hasDeferredSteering =
       prev?.deliveredCount !== undefined && prev.deliveredCount < prev.messageHashes.length;
+    const resumable = !hasDeferredSteering && (submittedHashes?.length ?? 0) > 0;
+    const { pendingTurn: _pendingTurn, deliveredCount: _deliveredCount, submittedHashes: _submitted, ...rest } =
+      prev ?? {};
     live.record = {
+      ...rest,
       agySessionId: live.agySessionId!,
       fingerprint: prev?.fingerprint ?? live.config.fingerprint,
-      ...(prev?.authKey !== undefined ? { authKey: prev.authKey } : {}),
       messageHashes: prev?.messageHashes ?? [],
       interrupted: true,
-      ...(!hasDeferredSteering && submittedHashes && submittedHashes.length > 0 ? { submittedHashes } : {}),
+      ...(resumable ? { submittedHashes: submittedHashes! } : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);
