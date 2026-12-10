@@ -779,29 +779,77 @@ describe("SessionStore", () => {
 describe("canResumeSession", () => {
   const hist = [user("q1"), asst("a1")];
 
-  it("allows resuming clean, interrupted, and pendingTurn records when prefix matches and delta exists", () => {
+  it("allows resuming clean, interrupted (matching submittedHashes), and pendingTurn (with deliveredCount) records", () => {
     const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    const submittedHashes = [...hist, user("q2")].map(hashMessage);
     expect(canResumeSession(rec(hist), next, "fp")).toBe(true);
-    expect(canResumeSession(rec(hist, { interrupted: true }), next, "fp")).toBe(true);
-    expect(canResumeSession(rec(hist, { pendingTurn: true }), next, "fp")).toBe(true);
+    expect(canResumeSession(rec(hist, { interrupted: true, submittedHashes }), next, "fp")).toBe(true);
+    expect(canResumeSession(rec(hist, { pendingTurn: true, deliveredCount: hist.length }), next, "fp")).toBe(true);
   });
 
-  it("allows resuming pendingTurn with deferredFromIndex even when no newer messages were appended", () => {
+  it("allows resuming pendingTurn with deliveredCount < messageHashes.length even when no newer messages were appended", () => {
     const prompt: LanguageModelV3Prompt = [sys, ...hist, user("steer")];
-    const r = rec([...hist, user("steer")], { pendingTurn: true, deferredFromIndex: 2 });
+    const r = rec([...hist, user("steer")], { pendingTurn: true, deliveredCount: 2 });
     expect(canResumeSession(r, prompt, "fp")).toBe(true);
   });
 
-  it("rejects missing, empty, mismatched fingerprint, diverged prefix, or empty catch-up delta", () => {
+  it("rejects missing, empty, mismatched fingerprint, diverged prefix, legacy records, edited interrupted turns, or empty delta", () => {
     const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    const submittedHashes = [...hist, user("q2")].map(hashMessage);
     expect(canResumeSession(undefined, next, "fp")).toBe(false);
     expect(canResumeSession(rec([]), next, "fp")).toBe(false);
     expect(canResumeSession(rec(hist), next, "other-fp")).toBe(false);
     // Undo / rewind shorter than stored prefix cannot resume the old session.
     expect(canResumeSession(rec(hist), [sys, user("q1")], "fp")).toBe(false);
-    // Interrupted or pendingTurn with nothing after prefix would produce an empty catch-up block.
-    expect(canResumeSession(rec(hist, { interrupted: true }), [sys, ...hist], "fp")).toBe(false);
-    expect(canResumeSession(rec(hist, { pendingTurn: true }), [sys, ...hist], "fp")).toBe(false);
+    // Interrupted record without submittedHashes (legacy or killed-on-timeout) cannot safely resume.
+    expect(canResumeSession(rec(hist, { interrupted: true }), next, "fp")).toBe(false);
+    // Interrupted turn edited from q2 -> q2-edited: submittedHashes no longer matches prefix.
+    expect(
+      canResumeSession(rec(hist, { interrupted: true, submittedHashes }), [sys, ...hist, user("q2-edited")], "fp"),
+    ).toBe(false);
+    // Legacy pendingTurn record without deliveredCount may have unsent deferred steering.
+    expect(canResumeSession(rec(hist, { pendingTurn: true }), next, "fp")).toBe(false);
+    // Interrupted or pendingTurn with nothing after start index would produce an empty catch-up block.
+    expect(
+      canResumeSession(rec(hist, { interrupted: true, submittedHashes: hist.map(hashMessage) }), [sys, ...hist], "fp"),
+    ).toBe(false);
+    expect(
+      canResumeSession(rec(hist, { pendingTurn: true, deliveredCount: hist.length }), [sys, ...hist], "fp"),
+    ).toBe(false);
+  });
+});
+
+describe("decideSync recoverPendingTurn", () => {
+  const hist = [user("q1")];
+
+  it("preserves trailing user image attachments while checkpointing historical tool results", () => {
+    const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const prompt: LanguageModelV3Prompt = [
+      sys,
+      ...hist,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "t1", toolName: "read", input: { path: "a" } }] },
+      toolMsg("t1", "read", { type: "text", value: "file A" }),
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "inspect this screenshot" },
+          { type: "file", mediaType: "image/png", data: imgBytes },
+        ],
+      },
+    ];
+    const r = rec(hist, { pendingTurn: true, deliveredCount: hist.length });
+    const d = decideSync(r, prompt, "fp", undefined, { recoverPendingTurn: true });
+    expect(d.kind).toBe("catch-up");
+    expect(d.blocks[0]).toEqual({
+      type: "text",
+      text: expect.stringContaining("file A"),
+    });
+    expect(d.blocks).toContainEqual({ type: "text", text: "inspect this screenshot" });
+    expect(d.blocks).toContainEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: Buffer.from(imgBytes).toString("base64"),
+    });
   });
 });
 
