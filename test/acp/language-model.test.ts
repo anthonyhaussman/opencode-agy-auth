@@ -1173,6 +1173,69 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
   });
 
+  it("finishes cleanly without emitting tool calls when agy fails bridge calls before parking them and answers", async () => {
+    // agy can advertise bridge tool_call updates and then reject them internally before ever
+    // requesting permission or calling the MCP bridge, recovering with a full text answer.
+    const bridgeToolCall = (toolCallId: string, pathArg: string) =>
+      toolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: "call_mcp_tool",
+        title: "MCP Tool read",
+        kind: "execute",
+        rawInput: {
+          ServerName: "opencode-bridge_bridge",
+          ToolName: "read",
+          Arguments: { path: pathArg },
+        },
+      });
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [
+          bridgeToolCall("t1", "a"),
+          bridgeToolCall("t2", "b"),
+          chunk("tool validation failed internally, answering directly", "agent_thought_chunk"),
+          chunk("Here is the answer without tools."),
+        ],
+        reply: END,
+      },
+      PROMPT_OK,
+    ]);
+
+    const firstHistory = [user("check a and b")];
+    const first = await run(h, opts(firstHistory, { tools: [READ_TOOL] }));
+
+    // OpenCode must not see bogus client-executed tool-calls or a "tool-calls" finish reason,
+    // which would cause it to execute the abandoned tools and hit empty_reply on the next step.
+    expect(errorsOf(first)).toHaveLength(0);
+    expect(first.filter((p) => p.type === "tool-call")).toEqual([]);
+    expect(textOf(first)).toBe("Here is the answer without tools.");
+    expect(finishOf(first).finishReason.unified).toBe("stop");
+
+    // Unparked bridge calls must be cleaned out of live session state so they cannot leak into later turns.
+    const live = h.deps.pool.get("ses-1")!;
+    expect(live.turn).toBeUndefined();
+    expect(live.pending.size).toBe(0);
+    expect(live.callOrder).toEqual([]);
+    const record = await h.deps.store.get("ses-1");
+    expect(record?.interrupted).toBe(false);
+    expect(record?.pendingTurn).toBeUndefined();
+
+    // A follow-up turn continues cleanly on the same agy session.
+    const second = await run(
+      h,
+      opts([...firstHistory, assistant("Here is the answer without tools."), user("thanks")], { tools: [READ_TOOL] }),
+    );
+    expect(errorsOf(second)).toHaveLength(0);
+    expect(textOf(second)).toBe("ok");
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(h.recv("session/prompt")).toHaveLength(2);
+  });
+
   it("side-call thinking-only retry via doGenerate uses distinct part ids on the same warm process", async () => {
     const h = harness([
       INIT,
