@@ -1243,7 +1243,61 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/prompt")).toHaveLength(2);
   });
 
-  it("unblocks a parallel batch when one bridge call parks and a sibling fails before parking", async () => {
+  it("unblocks a parallel batch when one bridge call parks and siblings fail before parking", async () => {
+    const bridgeToolCall = (toolCallId: string, pathArg: string, status?: string) =>
+      toolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: "call_mcp_tool",
+        title: "MCP Tool read",
+        kind: "execute",
+        ...(status ? { status } : {}),
+        rawInput: {
+          ServerName: "opencode-bridge_bridge",
+          ToolName: "read",
+          Arguments: { path: pathArg },
+        },
+      });
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        // Sibling t2 fails via a follow-up tool_call_update; sibling t3 arrives already failed
+        // on its initial tool_call with no follow-up update. Neither should stall valid sibling t1.
+        notify: [
+          bridgeToolCall("t2", "b"),
+          toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed" }),
+          bridgeToolCall("t3", "c", "failed"),
+        ],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("done")],
+        reply: END,
+      },
+    ]);
+
+    const history = [user("read a, b, and c")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(errorsOf(first)).toHaveLength(0);
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    expect((first.filter((p) => p.type === "tool-call") as any[]).map((p) => p.toolCallId)).toEqual(["t1"]);
+
+    const live = h.deps.pool.get("ses-1")!;
+    expect(live.pending.has("t2")).toBe(false);
+    expect(live.pending.has("t3")).toBe(false);
+    expect(live.callOrder).toEqual(["t1"]);
+
+    const second = await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(errorsOf(second)).toHaveLength(0);
+    expect(textOf(second)).toBe("done");
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+  });
+
+  it("preserves advertised issue order when parallel bridge calls park out of order", async () => {
     const bridgeToolCall = (toolCallId: string, pathArg: string) =>
       toolUpdate({
         sessionUpdate: "tool_call",
@@ -1261,36 +1315,31 @@ describe("AgyAcpLanguageModel", () => {
       INIT,
       AUTH,
       NEW,
+      PROMPT_OK,
       {
         expect: "session/prompt",
-        // Sibling t2 is advertised then fails internally before permission/MCP; t1 proceeds normally.
-        notify: [
-          bridgeToolCall("t2", "b"),
-          toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed" }),
-        ],
-        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
-        notifyAfter: [chunk("done")],
-        reply: END,
+        notify: [bridgeToolCall("t1", "a"), bridgeToolCall("t2", "b")],
+        waitCancel: true,
+        reply: { stopReason: "cancelled" },
       },
     ]);
-
-    const history = [user("read a and b")];
-    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
-    expect(errorsOf(first)).toHaveLength(0);
-    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
-    expect((first.filter((p) => p.type === "tool-call") as any[]).map((p) => p.toolCallId)).toEqual(["t1"]);
-
+    await run(h, opts([user("warm")], { tools: [READ_TOOL] }));
     const live = h.deps.pool.get("ses-1")!;
-    expect(live.pending.has("t2")).toBe(false);
-    expect(live.callOrder).toEqual(["t1"]);
 
-    const second = await run(
-      h,
-      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
-    );
-    expect(errorsOf(second)).toHaveLength(0);
-    expect(textOf(second)).toBe("done");
-    expect(finishOf(second).finishReason.unified).toBe("stop");
+    const turn = live.startTurn([{ type: "text", text: "parallel" }]);
+    await waitFor(() => turn.pendingBridgeParts.size === 2);
+
+    // Claim t2 before t1: t2 must wait behind t1 so OpenCode sees [t1, t2] in advertised order.
+    const c2 = live.pending.claim("read", { path: "b" });
+    expect(turn.queue).toEqual([]);
+    const c1 = live.pending.claim("read", { path: "a" });
+    expect(turn.pendingBridgeParts.size).toBe(0);
+    expect(
+      turn.queue.filter((e) => e.kind === "part" && e.bridgeCallId).map((e) => (e as { bridgeCallId: string }).bridgeCallId),
+    ).toEqual(["t1", "t2"]);
+
+    live.cancelTurn();
+    await Promise.all([c1, c2, turn.done]);
   });
 
   it("side-call thinking-only retry via doGenerate uses distinct part ids on the same warm process", async () => {
