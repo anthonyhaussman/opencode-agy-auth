@@ -83,11 +83,13 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       prompt: LanguageModelV3CallOptions["prompt"],
       tools?: any[],
       extraHeaders?: Record<string, string>,
+      abortSignal?: AbortSignal,
     ) =>
       model
         .doStream({
           prompt,
           tools,
+          abortSignal,
           headers: { [SESSION_HEADER]: session, ...extraHeaders },
         } as LanguageModelV3CallOptions)
         .then((r: any) => collect(r.stream));
@@ -286,6 +288,73 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const finalRecord = await store.get("live-pending-resume");
       expect(finalRecord?.agySessionId).toBe(agySid);
       expect(finalRecord?.pendingTurn).toBeUndefined();
+    } finally {
+      resumeSpy.mockRestore();
+    }
+  });
+
+  it("resumes a session aborted while paused on a pendingTurn MCP tool call across restart", { timeout: 240_000 }, async () => {
+    const resumeSpy = vi.spyOn(AgyAcpProcess.prototype, "resumeSession");
+    try {
+      const { call, pool, store } = await setupModel();
+      const session = "live-abort-pending-resume";
+      const token = "amber-7314";
+
+      // Turn 1: establish session history and warm prompt cache.
+      const p1 = [user(`Remember the code ${token}. Reply only with stored.`)];
+      const r1 = await call(session, p1, [echoTool]);
+      expect(finishOf(r1).finishReason.unified).toBe("stop");
+      const r1Text = textOf(r1).trim();
+      const agySid = (await store.get(session))?.agySessionId;
+      expect(agySid).toBeTruthy();
+
+      // Turn 2: trigger a real MCP bridge tool call so the session pauses in pendingTurn: true.
+      const ac = new AbortController();
+      const p2: LanguageModelV3CallOptions["prompt"] = [
+        ...p1,
+        { role: "assistant", content: [{ type: "text", text: r1Text }] },
+        user("Call the echo tool with text 'quartz-5501' and wait for its result."),
+      ];
+      const r2 = await call(session, p2, [echoTool], undefined, ac.signal);
+      const toolCall = r2.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
+      expect(toolCall?.toolName).toBe("echo");
+      expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
+      expect((await store.get(session))?.pendingTurn).toBe(true);
+
+      // Abort while paused on the pending MCP tool call, then wait for cancel + interrupt persistence.
+      const live = pool.get(session)!;
+      const pausedTurn = live.turn!;
+      ac.abort(new Error("user cancelled while paused"));
+      await pausedTurn.interruptWrite;
+      // Wait for agy to finish processing session/cancel + the rejected MCP call before restart.
+      const deadline = Date.now() + 10_000;
+      while (!pausedTurn.settled && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(pausedTurn.settled).toBeDefined();
+
+      const abortedRecord = await store.get(session);
+      expect(abortedRecord?.interrupted).toBe(true);
+      expect(abortedRecord?.pendingTurn).toBeUndefined();
+
+      // Restart: kill the agy process.
+      await live.proc.dispose();
+
+      // Turn 3: follow up after the cancelled tool call; should resume the same agy session and preserve cache.
+      const p3: LanguageModelV3CallOptions["prompt"] = [
+        ...p2,
+        user("Never mind the echo tool. Reply only with the code I asked you to remember earlier."),
+      ];
+      const r3 = await call(session, p3, [echoTool]);
+      const finish3 = finishOf(r3);
+      expect(finish3.finishReason.unified).toBe("stop");
+      expect(textOf(r3)).toContain(token);
+      expect(resumeSpy).toHaveBeenCalledTimes(1);
+      expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
+      expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
+      const finalRecord = await store.get(session);
+      expect(finalRecord?.agySessionId).toBe(agySid);
+      expect(finalRecord?.interrupted).toBe(false);
     } finally {
       resumeSpy.mockRestore();
     }
