@@ -88,6 +88,8 @@ export class LiveTurn {
   readonly queue: TurnEvent[] = [];
   readonly mapper: StreamMapper;
   readonly parked = new Set<string>();
+  /** Bridge `tool-call` parts held until agy parks them via permission or MCP claim. */
+  readonly pendingBridgeParts = new Map<string, LanguageModelV3StreamPart>();
   readonly signal = new Signal();
   settled?: { result?: PromptResult; error?: unknown };
   aborted?: unknown;
@@ -406,8 +408,7 @@ export class LiveSession implements PoolEntry {
     const { response, allowed } = decidePermission({ ...req, toolCall });
     if (allowed && classifyToolCall(toolCall).kind === "bridge") {
       // Bridge calls wait on OpenCode; nothing else is allowed.
-      this.turn?.parked.add(id);
-      this.turn?.signal.fire();
+      this.parkBridgeCall(id);
     } else if (!allowed) {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id})`);
     }
@@ -415,8 +416,26 @@ export class LiveSession implements PoolEntry {
   }
 
   private markClaimed(id: string): void {
-    this.turn?.parked.add(id);
-    this.turn?.signal.fire();
+    this.parkBridgeCall(id);
+  }
+
+  private parkBridgeCall(id: string): void {
+    const turn = this.turn;
+    if (!turn) return;
+    turn.parked.add(id);
+    const part = turn.pendingBridgeParts.get(id);
+    if (part) {
+      turn.pendingBridgeParts.delete(id);
+      turn.queue.push({ kind: "part", part, bridgeCallId: id });
+    }
+    turn.signal.fire();
+  }
+
+  private dropUnparkedBridgeCall(turn: LiveTurn, id: string): void {
+    if (!turn.pendingBridgeParts.delete(id)) return;
+    this.pending.drop(id);
+    const i = this.callOrder.indexOf(id);
+    if (i >= 0) this.callOrder.splice(i, 1);
   }
 
   startTurn(blocks: AcpContentBlock[], idPrefix = ""): LiveTurn {
@@ -427,6 +446,13 @@ export class LiveSession implements PoolEntry {
       if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
         const merged = { ...this.toolCalls.get(u.toolCallId), ...definedOnly(u as AcpToolCall) } as AcpToolCall;
         this.toolCalls.set(u.toolCallId, merged);
+      }
+      if (
+        u.sessionUpdate === "tool_call_update" &&
+        (u.status === "failed" || u.status === "completed") &&
+        turn.pendingBridgeParts.has(u.toolCallId)
+      ) {
+        this.dropUnparkedBridgeCall(turn, u.toolCallId);
       }
       if (u.sessionUpdate === "usage_update" && typeof u.used === "number" && Number.isFinite(u.used)) {
         turn.contextUsed = u.used;
@@ -449,7 +475,15 @@ export class LiveSession implements PoolEntry {
       }
       for (const part of ev.parts) {
         const isBridge = part.type === "tool-call" && part.toolCallId === ev.bridgeCall?.callId;
-        turn.queue.push(isBridge ? { kind: "part", part, bridgeCallId: part.toolCallId } : { kind: "part", part });
+        if (isBridge) {
+          if (turn.parked.has(part.toolCallId)) {
+            turn.queue.push({ kind: "part", part, bridgeCallId: part.toolCallId });
+          } else {
+            turn.pendingBridgeParts.set(part.toolCallId, part);
+          }
+        } else {
+          turn.queue.push({ kind: "part", part });
+        }
       }
       if (ev.violation) {
         turn.queue.push({ kind: "violation", toolName: ev.violation.toolName });
@@ -457,11 +491,21 @@ export class LiveSession implements PoolEntry {
       }
       turn.signal.fire();
     });
+    const cleanupOnSettle = () => {
+      for (const id of [...turn.pendingBridgeParts.keys()]) {
+        this.dropUnparkedBridgeCall(turn, id);
+      }
+      for (const id of turn.parked) {
+        this.pending.abandonById(id);
+      }
+    };
     turn.done = this.proc.prompt(sessionId, blocks).then(
       (result) => {
+        cleanupOnSettle();
         turn.settled = { result };
       },
       (error) => {
+        cleanupOnSettle();
         turn.settled = { error };
       },
     );

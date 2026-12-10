@@ -146,6 +146,31 @@ export class PendingTools {
     entry.timedOut = true;
   }
 
+  /**
+   * Marks an unclaimed call as soft-timed-out by id when agy settles the turn
+   * after parking it via permission without ever invoking the MCP bridge.
+   */
+  abandonById(callId: string): boolean {
+    const entry = this.entries.get(callId);
+    if (!entry || entry.claimed) return false;
+    entry.claimed = true;
+    if (entry.early) {
+      this.entries.delete(callId);
+      this.late.push({ callId, outcome: entry.early });
+      return true;
+    }
+    entry.timedOut = true;
+    return true;
+  }
+
+  /** Removes an expected call that agy abandoned before ever parking or claiming it. */
+  drop(callId: string): boolean {
+    const entry = this.entries.get(callId);
+    if (!entry || entry.claimed) return false;
+    this.entries.delete(callId);
+    return true;
+  }
+
   resolve(callId: string, outcome: ToolOutcome): boolean {
     const entry = this.entries.get(callId);
     if (!entry) return false;

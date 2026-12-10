@@ -192,6 +192,29 @@ describe("McpBridge", () => {
     expect(onClaim).toHaveBeenCalledTimes(1);
   });
 
+  it("drop removes an unclaimed entry and leaves claimed entries untouched", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
+    pending.expect({ callId: "t2", toolName: "read", input: { path: "b" } });
+    const claimed = pending.claim("read", { path: "b" });
+    expect(pending.drop("t1")).toBe(true);
+    expect(pending.has("t1")).toBe(false);
+    expect(pending.drop("t1")).toBe(false);
+    expect(pending.drop("t2")).toBe(false);
+    expect(pending.resolve("t2", { text: "ok", isError: false })).toBe(true);
+    expect(await claimed).toEqual({ text: "ok", isError: false });
+  });
+
+  it("abandonById converts an unclaimed entry so its result becomes a late result", () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
+    expect(pending.abandonById("t1")).toBe(true);
+    expect(pending.abandonById("t1")).toBe(false);
+    expect(pending.resolve("t1", { text: "late", isError: false })).toBe(true);
+    expect(pending.takeLateResults()).toEqual([{ callId: "t1", outcome: { text: "late", isError: false } }]);
+    expect(pending.size).toBe(0);
+  });
+
   it("tool_summary_passes_validation_with_strict_schema", async () => {
     const { pending, client } = await setup();
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });

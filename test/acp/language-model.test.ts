@@ -1228,12 +1228,69 @@ describe("AgyAcpLanguageModel", () => {
     // A follow-up turn continues cleanly on the same agy session.
     const second = await run(
       h,
-      opts([...firstHistory, assistant("Here is the answer without tools."), user("thanks")], { tools: [READ_TOOL] }),
+      opts(
+        [
+          ...firstHistory,
+          { role: "assistant", content: [{ type: "text", text: "Here is the answer without tools." }] },
+          user("thanks"),
+        ],
+        { tools: [READ_TOOL] },
+      ),
     );
     expect(errorsOf(second)).toHaveLength(0);
     expect(textOf(second)).toBe("ok");
     expect(finishOf(second).finishReason.unified).toBe("stop");
     expect(h.recv("session/prompt")).toHaveLength(2);
+  });
+
+  it("unblocks a parallel batch when one bridge call parks and a sibling fails before parking", async () => {
+    const bridgeToolCall = (toolCallId: string, pathArg: string) =>
+      toolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: "call_mcp_tool",
+        title: "MCP Tool read",
+        kind: "execute",
+        rawInput: {
+          ServerName: "opencode-bridge_bridge",
+          ToolName: "read",
+          Arguments: { path: pathArg },
+        },
+      });
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        // Sibling t2 is advertised then fails internally before permission/MCP; t1 proceeds normally.
+        notify: [
+          bridgeToolCall("t2", "b"),
+          toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed" }),
+        ],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("done")],
+        reply: END,
+      },
+    ]);
+
+    const history = [user("read a and b")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(errorsOf(first)).toHaveLength(0);
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    expect((first.filter((p) => p.type === "tool-call") as any[]).map((p) => p.toolCallId)).toEqual(["t1"]);
+
+    const live = h.deps.pool.get("ses-1")!;
+    expect(live.pending.has("t2")).toBe(false);
+    expect(live.callOrder).toEqual(["t1"]);
+
+    const second = await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(errorsOf(second)).toHaveLength(0);
+    expect(textOf(second)).toBe("done");
+    expect(finishOf(second).finishReason.unified).toBe("stop");
   });
 
   it("side-call thinking-only retry via doGenerate uses distinct part ids on the same warm process", async () => {
