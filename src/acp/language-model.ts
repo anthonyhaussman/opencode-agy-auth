@@ -770,7 +770,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         if (ev.bridgeCallId) emitted.push(ev.bridgeCallId);
       }
       if (turn.aborted !== undefined) return { kind: "aborted" };
-      if (emitted.length > 0 && (turn.settled || emitted.every((id) => turn.parked.has(id)))) {
+      if (
+        emitted.length > 0 &&
+        (turn.settled || (turn.pendingBridgeParts.size === 0 && emitted.every((id) => turn.parked.has(id))))
+      ) {
         out.emit(...(turn.settled ? turn.mapper.finish() : turn.mapper.flush()));
         return { kind: "tool-calls" };
       }
