@@ -2612,7 +2612,7 @@ describe("AgyAcpLanguageModel", () => {
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
     expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
-    expect((await h.deps.store.get("ses-1"))?.deferredFromIndex).toBe(3);
+    expect((await h.deps.store.get("ses-1"))?.deliveredCount).toBe(3);
 
     // Process dies while paused on tool-calls (pendingTurn: true) with deferred steering:
     // resumes s1 to preserve prompt cache and replays catch-up from the deferred steering onward.
@@ -2637,13 +2637,20 @@ describe("AgyAcpLanguageModel", () => {
     expect(finalRecord?.agySessionId).toBe("s1");
     expect(finalRecord?.interrupted).toBe(false);
     expect(finalRecord?.pendingTurn).toBeUndefined();
-    expect(finalRecord?.deferredFromIndex).toBeUndefined();
+    expect(finalRecord?.deliveredCount).toBeUndefined();
   });
 
-  it("resumes an interrupted session across process restart with delta catch-up", async () => {
+  it("resumes an actually aborted turn across process restart when the aborted input is kept", async () => {
     const h = harness({
       runs: [
-        [INIT, AUTH, NEW, PROMPT_OK],
+        [
+          INIT,
+          AUTH,
+          NEW,
+          PROMPT_OK,
+          { expect: "session/prompt", notify: [chunk("partial")], delayMs: 0, reply: undefined },
+          { expect: "session/cancel", reply: undefined },
+        ],
         [
           INIT,
           AUTH,
@@ -2654,30 +2661,282 @@ describe("AgyAcpLanguageModel", () => {
     });
     const h1 = [user("remember alpha")];
     await run(h, opts(h1));
-    const live = h.deps.pool.get("ses-1")!;
-    const record = (await h.deps.store.get("ses-1"))!;
-    // Simulate a subsequent turn being aborted/interrupted before the agy process restarts.
-    await h.deps.store.set("ses-1", { ...record, interrupted: true });
-    await live.proc.dispose();
-
     const h2 = [
       ...h1,
       { role: "assistant" as const, content: [{ type: "text" as const, text: "a" }] },
+      user("turn B"),
+    ];
+    const ac = new AbortController();
+    const { stream } = await h.model.doStream(opts(h2, { abortSignal: ac.signal }));
+    const reader = stream.getReader();
+    const aborted: LanguageModelV3StreamPart[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      aborted.push(value);
+      if (value.type === "text-delta") ac.abort(new Error("stop"));
+    }
+    expect(errorsOf(aborted)).toHaveLength(1);
+    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const h3 = [
+      ...h2,
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "partial" }] },
       user("follow up after interrupt"),
     ];
-    const second = await run(h, opts(h2));
-    expect(errorsOf(second)).toEqual([]);
-    expect(finishOf(second).finishReason.unified).toBe("stop");
-    expect(textOf(second)).toBe("recovered");
+    const third = await run(h, opts(h3));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(textOf(third)).toBe("recovered");
     expect(h.recv("session/resume")).toHaveLength(1);
     expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
     expect(h.recv("session/new")).toHaveLength(1);
-    const catchUp = promptTexts(h)[1]!;
+    const catchUp = promptTexts(h)[2]!;
     expect(catchUp).toHaveLength(1);
     expect(catchUp[0]).toContain("<conversation-checkpoint>");
     expect(catchUp[0]).toContain("follow up after interrupt");
     expect(catchUp[0]).not.toContain("remember alpha");
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(false);
+  });
+
+  it("does not resume an interrupted session when the user edits the aborted turn", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          PROMPT_OK,
+          { expect: "session/prompt", notify: [chunk("partial")], delayMs: 0, reply: undefined },
+          { expect: "session/cancel", reply: undefined },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("fresh C", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("remember alpha")];
+    await run(h, opts(h1));
+    const h2 = [
+      ...h1,
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "a" }] },
+      user("discarded B"),
+    ];
+    const ac = new AbortController();
+    const { stream } = await h.model.doStream(opts(h2, { abortSignal: ac.signal }));
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta") ac.abort(new Error("stop"));
+    }
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    // User replaces aborted turn B with C: must open a new session instead of resuming s1 (which saw B).
+    const hEdited = [
+      ...h1,
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "a" }] },
+      user("replacement C"),
+    ];
+    const third = await run(h, opts(hEdited));
+    expect(errorsOf(third)).toEqual([]);
+    expect(finishOf(third).finishReason.unified).toBe("stop");
+    expect(textOf(third)).toBe("fresh C");
+    expect(h.recv("session/resume")).toHaveLength(0);
+    expect(h.recv("session/new")).toHaveLength(2);
+    const replay = promptTexts(h)[2]!;
+    expect(replay[0]).toContain("remember alpha");
+    expect(replay.join("\n")).toContain("replacement C");
+    expect(replay.join("\n")).not.toContain("discarded B");
+    expect((await h.deps.store.get("ses-1"))?.agySessionId).toBe("s2");
+  });
+
+  it("still recovers pendingTurn after aborting during a delayed session/resume", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", delayMs: 120, reply: { models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("recovered after retry")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
+    // First attempt aborts while session/resume is still in flight; pool retains the resumed session.
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("cancel during resume")), 25);
+    const aborted = await run(h, opts(h2, { tools: [READ_TOOL], abortSignal: ac.signal }));
+    expect(errorsOf(aborted)).toHaveLength(1);
+
+    // Retry with a tool-result-only delta gets the pooled resumed session (created === false)
+    // and must still send the catch-up prompt instead of silently emitting stop.
+    const retried = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(retried)).toEqual([]);
+    expect(finishOf(retried).finishReason.unified).toBe("stop");
+    expect(textOf(retried)).toBe("recovered after retry");
+    expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/prompt")).toHaveLength(2);
+    expect(promptTexts(h)[1]![0]).toContain("file A");
+  });
+
+  it("falls back to full replay for legacy pendingTurn records lacking deliveredCount", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("legacy replay", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    const saved = (await h.deps.store.get("ses-1"))!;
+    // Seed a pre-upgrade pendingTurn record without deliveredCount.
+    const { deliveredCount: _drop, ...legacy } = saved;
+    await h.deps.store.set("ses-1", legacy);
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(textOf(second)).toBe("legacy replay");
+    expect(h.recv("session/resume")).toHaveLength(0);
+    expect(h.recv("session/new")).toHaveLength(2);
+    expect(promptTexts(h)[1]![0]).toContain("read a");
+    expect(promptTexts(h)[1]![0]).toContain("file A");
+  });
+
+  it("preserves trailing user image attachments when recovering a pendingTurn session", async () => {
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("saw image")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("read a")];
+    await run(h, opts(h1, { tools: [READ_TOOL] }));
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const h2 = [
+      ...h1,
+      assistantCall("t1", { path: "a" }),
+      toolResult("t1", "file A"),
+      {
+        role: "user" as const,
+        content: [
+          { type: "text" as const, text: "inspect this screenshot" },
+          { type: "file" as const, mediaType: "image/png", data: pngBytes },
+        ],
+      },
+    ];
+    const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
+    expect(errorsOf(second)).toEqual([]);
+    expect(textOf(second)).toBe("saw image");
+    expect(h.recv("session/resume")).toHaveLength(1);
+    const outgoing = h.recv("session/prompt")[1]!.message.params.prompt as Array<Record<string, unknown>>;
+    expect(outgoing[0]).toEqual({ type: "text", text: expect.stringContaining("file A") });
+    expect(outgoing).toContainEqual({ type: "text", text: "inspect this screenshot" });
+    expect(outgoing).toContainEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: Buffer.from(pngBytes).toString("base64"),
+    });
+  });
+
+  it("preserves resumed messageHashes if aborted during the first recovery prompt", async () => {
+    const h = harness({
+      runs: [
+        [INIT, AUTH, NEW, PROMPT_OK],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("partial")], delayMs: 0, reply: undefined },
+          { expect: "session/cancel", reply: undefined },
+        ],
+        [
+          INIT,
+          AUTH,
+          { expect: "session/resume", reply: { models: NEW.reply.models } },
+          { expect: "session/prompt", notify: [chunk("recovered 2")], reply: END },
+        ],
+      ],
+    });
+    const h1 = [user("remember alpha")];
+    await run(h, opts(h1));
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const h2 = [
+      ...h1,
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "a" }] },
+      user("turn 2"),
+    ];
+    const ac = new AbortController();
+    const { stream } = await h.model.doStream(opts(h2, { abortSignal: ac.signal }));
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta") ac.abort(new Error("stop"));
+    }
+    const afterAbort = await h.deps.store.get("ses-1");
+    expect(afterAbort?.interrupted).toBe(true);
+    expect(afterAbort?.messageHashes).toHaveLength(1);
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+
+    const third = await run(h, opts(h2));
+    expect(errorsOf(third)).toEqual([]);
+    expect(textOf(third)).toBe("recovered 2");
+    expect(h.recv("session/resume")).toHaveLength(2);
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(promptTexts(h)[2]![0]).not.toContain("remember alpha");
   });
 
   it("falls back to a fresh session and full replay when resuming a pendingTurn session fails", async () => {
@@ -3728,26 +3987,19 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     await waitFor(() => claims(first.pending) >= 1);
     writeFileSync(
       path.join(h.dir, "scenario.json"),
-      JSON.stringify([
-        INIT,
-        AUTH,
-        { expect: "session/resume", reply: { models: NEW.reply.models } },
-        { expect: "session/prompt", notify: [chunk("resumed")], reply: END },
-      ]),
+      JSON.stringify([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("fresh")], reply: END }]),
     );
 
     const parts = await run(h, opts([...history, assistantCall("t1", { path: "a" }), user("never mind")], { tools: [READ_TOOL] }));
     expect(errorsOf(parts)).toEqual([]);
-    expect(textOf(parts)).toEqual(["resumed"]);
+    expect(textOf(parts)).toEqual(["fresh"]);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(h.recv("session/cancel")).toHaveLength(1);
     expect(first.dead).toBe(true);
     expect(h.starts()).toHaveLength(2);
-    expect(h.recv("session/resume")).toHaveLength(1);
     const replay = promptTexts(h)[1]!;
     expect(replay[0]).toContain("<conversation-checkpoint>");
-    expect(replay[0]).toContain("never mind");
-    expect(replay[0]).not.toContain("read a");
+    expect(replay[1]).toBe("never mind");
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("did not settle"));
   });
 

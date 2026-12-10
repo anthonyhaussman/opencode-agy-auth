@@ -255,8 +255,10 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       // Kill the agy process while the MCP tool call is still paused in-flight.
       await pool.get("live-pending-resume")!.proc.dispose();
 
-      // Turn 3: deliver the tool result after restart and ask for both the earlier code and tool output.
+      // Turn 3: deliver a tool result containing a token absent from the tool arguments,
+      // and ask for both the earlier code and the tool output.
       const input = typeof toolCall.input === "string" ? JSON.parse(toolCall.input) : toolCall.input;
+      const resultToken = "emerald-9412";
       const p3: LanguageModelV3CallOptions["prompt"] = [
         ...p2,
         { role: "assistant", content: [{ type: "tool-call", toolCallId: toolCall.toolCallId, toolName: "echo", input }] },
@@ -267,21 +269,23 @@ describe.skipIf(!LIVE)("live agy acp", () => {
               type: "tool-result",
               toolCallId: toolCall.toolCallId,
               toolName: "echo",
-              output: { type: "text", value: `ECHO:${input.text}` },
+              output: { type: "text", value: `RESULT:${resultToken}` },
             },
           ],
         },
-        user("Reply with both the code I asked you to remember earlier and the echo result."),
+        user("Reply with both the code I asked you to remember earlier and the echo result token."),
       ];
       const r3 = await call("live-pending-resume", p3, [echoTool]);
       const finish3 = finishOf(r3);
       expect(finish3.finishReason.unified).toBe("stop");
       expect(textOf(r3)).toContain(token);
-      expect(textOf(r3)).toContain(input.text);
+      expect(textOf(r3)).toContain(resultToken);
       expect(resumeSpy).toHaveBeenCalledTimes(1);
       expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
       expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
-      expect((await store.get("live-pending-resume"))?.pendingTurn).toBeUndefined();
+      const finalRecord = await store.get("live-pending-resume");
+      expect(finalRecord?.agySessionId).toBe(agySid);
+      expect(finalRecord?.pendingTurn).toBeUndefined();
     } finally {
       resumeSpy.mockRestore();
     }
