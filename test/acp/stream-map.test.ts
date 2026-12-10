@@ -52,6 +52,7 @@ describe("agy 429 chat text", () => {
     ["\n⚠ 5-hour usage limit reached\n", "5-hour usage limit reached"],
     ["\n⚠ 5-hour third-party usage limit reached\n", "5-hour third-party usage limit reached"],
     ["\n⚠ Usage limit reached. Try again later.\n", "Usage limit reached. Try again later."],
+    ["\n⚠ NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted\n", "NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted"],
   ])("records rolling usage limit warning %j instead of emitting it", (chunkText, expected) => {
     const m = new StreamMapper();
     expect(m.map(msg(chunkText)).parts).toEqual([]);
@@ -95,6 +96,17 @@ describe("agy 429 chat text", () => {
 });
 
 describe("text and reasoning blocks", () => {
+  it("accepts agy 1.5.28 step-keyed messageId on message and thought chunks", () => {
+    const m = new StreamMapper();
+    const withId = (u: AcpSessionUpdate): AcpSessionUpdate => ({ ...u, messageId: "step-3" }) as AcpSessionUpdate;
+    const t = m.map(withId(thought("hmm"))).parts;
+    const a = m.map(withId(msg("he"))).parts;
+    const b = m.map(withId(msg("llo"))).parts;
+    expect(t.map((p) => p.type)).toEqual(["reasoning-start", "reasoning-delta"]);
+    expect(a.map((p) => p.type)).toEqual(["reasoning-end", "text-start", "text-delta"]);
+    expect(b.map((p) => p.type)).toEqual(["text-delta"]);
+  });
+
   it("groups consecutive chunks and closes on flush", () => {
     const m = new StreamMapper();
     const a = m.map(msg("he")).parts;
