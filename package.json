@@ -44,7 +44,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "tsup": "^9.0.0",
     "typescript": "^7.0.2",
