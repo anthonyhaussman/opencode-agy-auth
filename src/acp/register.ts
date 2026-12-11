@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { OpenCodeV2PluginContext, OpenCodeV2Registration, PluginClient } from "./types";
 import { createAgyPluginInstaller } from "./agy-plugin";
 import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
@@ -51,6 +52,18 @@ export interface AgyAcpRegistration {
 }
 
 const PLUGIN_NOTICE_TITLE = "agy plugin installed";
+/**
+ * The event stream is host-wide, so every location's instance sees every
+ * `location.shutdown`. An event or context without a directory counts as own.
+ */
+function isOwnLocation(
+  event: { directory?: string; workspaceID?: string } | undefined,
+  own: { directory?: string; workspaceID?: string } | undefined,
+): boolean {
+  if (!event?.directory || !own?.directory) return true;
+  return path.resolve(event.directory) === path.resolve(own.directory) && event.workspaceID === own.workspaceID;
+}
+
 const EVENT_TYPES = [
   "session.deleted",
   "session.moved",
@@ -483,7 +496,7 @@ export async function registerAgyAcpProvider(
                   probing = runProbe();
                   void discover();
                 }
-              } else if (ev?.type === "location.shutdown") {
+              } else if (ev?.type === "location.shutdown" && isOwnLocation(ev.location, ctx.location)) {
                 void handle
                   .dispose()
                   .catch((error) =>
