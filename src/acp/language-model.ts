@@ -23,11 +23,13 @@ import type { AcpContentBlock, PromptResult } from "./process";
 import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
 import {
+  canResumeSession,
   decideForkDelta,
   decideSync,
   fingerprintOf,
   hashMessage,
   renderToolIndex,
+  trailingUserStartIndex,
   type SessionRecord,
   type SyncDecision,
 } from "./session-sync";
@@ -338,11 +340,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
       const record = await deps.store.get(key);
-      // Resume only a cleanly finished agy session: an interrupted or paused tool-call turn cannot be resumed.
-      const resumeId =
-        record?.fingerprint === fingerprint && !record.interrupted && !record.pendingTurn
-          ? record.agySessionId
-          : undefined;
+      // Resume the stored agy session when config and history prefix match (including after an
+      // interrupted or mid-tool-call turn so prompt cache survives process restarts).
+      const resumeId = canResumeSession(record, o.prompt, fingerprint) ? record!.agySessionId : undefined;
       // On the first turn of an OpenCode forked session, fork the parent's clean agy session
       // only when its stored messages are an exact prefix of this prompt (tip fork).
       let forkParent: SessionRecord | undefined;
@@ -357,9 +357,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         }
       }
       const acquired = await waitBounded(
-        deps.pool.acquire(key, fingerprint, () => {
+        deps.pool.acquire(key, fingerprint, async () => {
           created = true;
-          return LiveSession.create(deps, {
+          const s = await LiveSession.create(deps, {
             key,
             fingerprint,
             tools: ctx.tools,
@@ -367,6 +367,15 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             auth,
             ...(resumeId ? { resumeId } : forkParent ? { forkFromId: forkParent.agySessionId } : {}),
           });
+          if (s.resumed && record) {
+            s.record = record;
+            if (record.pendingTurn) s.needsPendingTurnRecovery = true;
+          } else if (s.forked && forkParent) {
+            s.record = { ...forkParent, agySessionId: s.agySessionId! };
+          } else if (!s.resumed && !s.forked && record?.fingerprint === fingerprint) {
+            s.needsFreshSync = true;
+          }
+          return s;
         }),
         o.abortSignal,
       );
@@ -376,17 +385,14 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       }
       const live = acquired.value;
       const forkedParent = created && live.forked ? forkParent : undefined;
-      if (forkedParent) {
-        live.record = { ...forkedParent, agySessionId: live.agySessionId! };
-      }
       // A new process holds no history unless it resumed or forked an agy session: replay everything
       // (unless the config changed, which decideSync reports).
-      const syncRecord = forkedParent
-        ? forkedParent
-        : created && !live.resumed && record?.fingerprint === fingerprint
-          ? undefined
-          : record;
-      const decision = decideSync(syncRecord, o.prompt, fingerprint);
+      // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
+      // (live.pending is empty), so recover via catch-up from `deliveredCount` onward.
+      const syncRecord = forkedParent ? forkedParent : live.needsFreshSync ? undefined : record;
+      const decision = decideSync(syncRecord, o.prompt, fingerprint, undefined, {
+        recoverPendingTurn: live.needsPendingTurnRecovery,
+      });
       if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
       const previous = live.turn;
@@ -416,7 +422,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         await previous.interruptWrite;
         live.turn = undefined;
       }
-      if (!created && (decision.kind === "fresh" || decision.kind === "changed")) {
+      if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
         live.config.session.modelId = this.modelId;
         await live.openSession();
       }
@@ -597,7 +603,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     let nudged = false;
     const resumedTurn = live.turn;
     if (resumedTurn) {
-      const driven = await this.drive(o, live, resumedTurn, out);
+      const priorDeferredStart =
+        live.record?.deliveredCount !== undefined && live.record.deliveredCount < live.record.messageHashes.length
+          ? live.record.deliveredCount
+          : undefined;
+      const deferredFromIndex =
+        pendingBlocks.length > 0 ? (priorDeferredStart ?? trailingUserStartIndex(o.prompt)) : undefined;
+      const driven = await this.drive(o, live, resumedTurn, out, deferredFromIndex);
       if (driven.kind !== "settled") {
         if (driven.kind === "tool-calls" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
         else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
@@ -614,7 +626,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const blocks = cleanBlocks([...lateBlocks(lateResults), ...pendingBlocks]);
     if (blocks.length === 0) {
       if (resumedTurn && !resumedTurn.answered) {
-        await this.markInterrupted(live);
+        await this.markInterrupted(live, resumedTurn.inputHashes);
         out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
         return;
       }
@@ -660,7 +672,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       turn.answered ||= first.answered;
     }
     if (!turn.answered) {
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       if (retryEmpty) return "empty";
       out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
       return;
@@ -682,7 +694,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     live: LiveSession,
     turn: LiveTurn,
     out: Out,
+    deferredFromIndex?: number,
   ): Promise<DriveResult> {
+    const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
+    turn.inputHashes = deferredFromIndex !== undefined ? hashes.slice(0, deferredFromIndex) : hashes;
     turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
     out.onCancel = () => turn.signal.fire();
     const outcome = await this.consume(turn, out);
@@ -691,7 +706,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
       turn.answered = false;
-      await this.writeRecord(live, o, true);
+      await this.writeRecord(live, o, true, deferredFromIndex);
       // agy reports cumulative PromptResult.usage only at turn end; attribute each LLM round's
       // usage_update once and reconcile the residual when the turn settles.
       const usage = live.takeStepUsage(turn);
@@ -706,7 +721,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
     if (outcome.kind === "violation") {
       live.pending.rejectAll(`agy tool ${outcome.toolName} is not allowed`);
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       out.error(
         new AgyAcpError(
           "other",
@@ -720,7 +735,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     live.turn = undefined;
     if (turn.settled!.error !== undefined) {
       const error = toAgyError(turn.settled!.error);
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       if (error.code === "crash" || live.dead) {
         live.pending.rejectAll(error.message);
         const key = live.config.key;
@@ -731,7 +746,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
     const limit = turn.mapper.rateLimit;
     if (limit !== undefined) {
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       const detail = /[.!?]$/.test(limit) ? limit : `${limit}.`;
       const hint = /usage limit reached/i.test(limit)
         ? "Wait for the quota to reset or switch model."
@@ -774,32 +789,58 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (turn.settled || turn.aborted !== undefined) return;
     turn.aborted = reason ?? new Error("Aborted");
     live.cancelTurn();
-    turn.interruptWrite = this.markInterrupted(live);
+    turn.interruptWrite = this.markInterrupted(live, turn.inputHashes);
     turn.signal.fire();
   }
 
-  private async writeRecord(live: LiveSession, o: LanguageModelV3CallOptions, pendingTurn = false): Promise<void> {
+  private async writeRecord(
+    live: LiveSession,
+    o: LanguageModelV3CallOptions,
+    pendingTurn = false,
+    deferredFromIndex?: number,
+  ): Promise<void> {
+    live.needsPendingTurnRecovery = false;
+    live.needsFreshSync = false;
     const key = live.config.key;
     if (key === undefined) return;
+    const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
     live.record = {
       agySessionId: live.agySessionId!,
       fingerprint: live.config.fingerprint,
       authKey: authKeyOf(live.config.auth),
-      messageHashes: o.prompt.filter((m) => m.role !== "system").map(hashMessage),
+      messageHashes: hashes,
       interrupted: false,
-      ...(pendingTurn ? { pendingTurn: true } : {}),
+      ...(pendingTurn
+        ? {
+            pendingTurn: true,
+            deliveredCount: deferredFromIndex !== undefined ? Math.min(deferredFromIndex, hashes.length) : hashes.length,
+          }
+        : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);
   }
 
-  private async markInterrupted(live: LiveSession): Promise<void> {
+  private async markInterrupted(live: LiveSession, submittedHashes?: string[]): Promise<void> {
+    live.needsPendingTurnRecovery = false;
+    live.needsFreshSync = false;
     const key = live.config.key;
     if (key === undefined) return;
+    const prev = live.record;
+    // If unsent steering was deferred in memory, omit `submittedHashes` so a process restart
+    // (which loses `live.deferredBlocks`) falls back to full replay rather than dropping it.
+    const hasDeferredSteering =
+      prev?.deliveredCount !== undefined && prev.deliveredCount < prev.messageHashes.length;
+    const resumable = !hasDeferredSteering && (submittedHashes?.length ?? 0) > 0;
+    const { pendingTurn: _pendingTurn, deliveredCount: _deliveredCount, submittedHashes: _submitted, ...rest } =
+      prev ?? {};
     live.record = {
-      ...(live.record ?? { fingerprint: live.config.fingerprint, messageHashes: [] }),
+      ...rest,
       agySessionId: live.agySessionId!,
+      fingerprint: prev?.fingerprint ?? live.config.fingerprint,
+      messageHashes: prev?.messageHashes ?? [],
       interrupted: true,
+      ...(resumable ? { submittedHashes: submittedHashes! } : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);

@@ -510,3 +510,20 @@ Date: 2026-12-10. OpenCode 2.5.1.
 - MCP wait limit: a blocked bridge `tools/call` failed with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn` (188.78 s for the whole prompt). Still 180 s; the bridge soft-reply stays 170 s.
 - antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `151.02 s`; `tools.opencode.sessionMove` succeeds in `3.37 s`. README note stays unchanged.
 - `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Resume of interrupted and pendingTurn sessions
+
+Date: 2026-12-11. Restart while paused probed live on `agy 1.5.27` and `agy 1.5.28`; abort while paused then restart probed on `agy 1.5.28` (PR #256).
+
+- `runLocked` now calls `session/resume` for interrupted and `pendingTurn` records when `canResumeSession` accepts them, instead of `session/new` plus history replay. The former `!record.interrupted && !record.pendingTurn` guard (82fc29e) was precautionary, with no spike evidence behind it.
+- Restart while paused on a bridge MCP call: the record keeps `pendingTurn: true` and `deliveredCount`. After the `agy acp` process is killed, `session/resume` reuses the same agy session, the provider sends only the messages from `deliveredCount` on, and `cacheRead > 0`.
+- Abort while paused on a bridge MCP call: `session/cancel` plus rejecting the pending MCP call settles the turn (the live test waits up to 10 s). `markInterrupted` writes `interrupted: true` and `submittedHashes`, and clears `pendingTurn` and `deliveredCount`. After a process restart, `session/resume` reuses the same agy session, the model recalls earlier turns, `cacheRead > 0`, and the record ends with `interrupted: false`.
+- Fallbacks: an interrupted record whose `submittedHashes` are not a prefix of the prompt, or that has deferred steering not yet sent, opens `session/new` with full replay. A failed `session/resume` still falls back to `session/new`.
+- Live suite (`AGY_ACP_LIVE=1`, 6 tests, including both restart cases) passes in 95.17 s on `agy 1.5.28` with this PR merged into main.
+- Not probed below `agy 1.5.27`; `MIN_AGY_VERSION` stays `1.5.10` because resume errors fall back to `session/new`.
+
+## `location.shutdown` scope (OpenCode 2.4.5, issue #260)
+
+- Each OpenCode location runs its own plugin instance, but `ctx.event.subscribe` is host-wide: every instance receives every `location.shutdown`. The `@opencode/schema` 2.4.6 event carries `location: { directory, workspaceID? }` at the top level, not in `data`.
+- Before the fix, evicting one idle location (or `DELETE /api/debug/location`) disposed the `google-agy-acp` registration in every loaded location until reload.
+- `register.ts` now disposes only when `event.location` matches `ctx.location` (resolved directory and `workspaceID`). An event or context without a directory still counts as own, so hosts that omit `location` keep the old behaviour. `location.reload` emits `location.shutdown` for each location, so every instance still cleans up.

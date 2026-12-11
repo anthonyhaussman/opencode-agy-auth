@@ -78,6 +78,8 @@ export interface OpenCodeV2SessionRegistry {
 
 export interface OpenCodeV2Event {
   type: string;
+  /** Location the event belongs to; the event stream is host-wide. */
+  location?: { directory?: string; workspaceID?: string };
   data?: any;
 }
 

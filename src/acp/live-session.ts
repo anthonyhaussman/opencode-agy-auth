@@ -100,6 +100,8 @@ export class LiveTurn {
   answered = false;
   /** True while this turn carries previously deferred steering blocks not yet committed by a tool-calls pause. */
   hasDeferred = false;
+  /** Non-system message hashes already submitted to agy for this turn (persisted if interrupted). */
+  inputHashes?: string[];
   /** Latest context use agy reported through `usage_update` (tokens). */
   contextUsed?: number;
   /** Unemitted positive `usage_update.used` awaiting the next `tool-calls` step. */
@@ -160,6 +162,10 @@ export class LiveSession implements PoolEntry {
   resumed = false;
   /** True while the current agy session was created via `session/fork` (it already holds the parent's history). */
   forked = false;
+  /** True after resuming a `pendingTurn` record across a restart until the first recovery sync writes a record. */
+  needsPendingTurnRecovery = false;
+  /** True when a newly opened session (not resumed/forked) still needs a full fresh replay despite an older stored record. */
+  needsFreshSync = false;
   turnSeq = 0;
   readonly callOrder: string[] = [];
   private deferredBlocks: AcpContentBlock[] = [];
@@ -329,6 +335,11 @@ export class LiveSession implements PoolEntry {
   /** Opens a new agy session (closing the current one, if any). */
   async openSession(): Promise<AcpModelInfo[]> {
     await this.closeSession();
+    this.resumed = false;
+    this.forked = false;
+    this.needsPendingTurnRecovery = false;
+    this.needsFreshSync = false;
+    this.record = undefined;
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
     this.currentModelId = res.currentModelId ?? this.config.session.modelId;

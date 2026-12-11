@@ -2015,6 +2015,48 @@ describe("registerAgyAcpProvider: events and per-session cwd", () => {
     expect(events.returnSpy).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["another directory", () => ({ directory: path.join(os.tmpdir(), "agy-other-location") })],
+    ["a workspace sharing this directory", (own: string) => ({ directory: own, workspaceID: "wrk_other" })],
+  ])("location.shutdown for %s is ignored and later events are still handled", async (_name, other) => {
+    const events = createEventStream();
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    const release = vi.spyOn(pool, "release");
+    const catalogDispose = vi.fn(async () => {});
+    const { ctx } = fakeCtx();
+    ctx.catalog.transform = vi.fn(async () => ({ dispose: catalogDispose }));
+    ctx.event = { subscribe: events.subscribe };
+
+    const reg = await register(ctx, { pool });
+
+    events.push({ type: "location.shutdown", location: other(ctx.location.directory), data: {} });
+    events.push({ type: "session.deleted", data: { sessionID: "ses-after" } });
+
+    await vi.waitFor(() => expect(release).toHaveBeenCalledWith("ses-after"));
+    expect(catalogDispose).not.toHaveBeenCalled();
+    expect(disposeAll).not.toHaveBeenCalled();
+    expect(events.opts?.signal?.aborted).toBe(false);
+    await reg.dispose();
+  });
+
+  it.each([
+    ["this directory", (own: string) => own],
+    ["this directory with a trailing separator", (own: string) => own + path.sep],
+  ])("location.shutdown for %s disposes the registration", async (_name, dir) => {
+    const events = createEventStream();
+    const pool = new AgyProcessPool<any>();
+    const disposeAll = vi.spyOn(pool, "disposeAll");
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+
+    await register(ctx, { pool });
+    events.push({ type: "location.shutdown", location: { directory: dir(ctx.location.directory) }, data: {} });
+
+    await vi.waitFor(() => expect(disposeAll).toHaveBeenCalledTimes(1));
+    expect(events.opts?.signal?.aborted).toBe(true);
+  });
+
   it("failing ctx.event.subscribe logs a warning without failing registerAgyAcpProvider", async () => {
     const log = vi.fn();
     const { ctx } = fakeCtx();

@@ -14,7 +14,19 @@ export interface SessionRecord {
   authKey?: string;
   messageHashes: string[];
   interrupted: boolean;
+  /**
+   * When `interrupted` is true, the non-system message hashes already submitted to agy
+   * before interruption. Resuming requires these hashes to match a prefix of the new prompt
+   * so edited/rewound interrupted turns fall back to `session/new` instead of keeping discarded history.
+   */
+  submittedHashes?: string[];
   pendingTurn?: boolean;
+  /**
+   * When `pendingTurn` is true, the number of leading entries in `messageHashes` already
+   * delivered to agy (equals `messageHashes.length` when no trailing user steering was
+   * deferred in memory). Legacy records without this field are not resumed across restarts.
+   */
+  deliveredCount?: number;
   updatedAt: number;
 }
 
@@ -439,6 +451,13 @@ export type SyncDecision =
       toolResults: Array<{ toolCallId: string; outcome: ToolOutcome }>;
     };
 
+export function trailingUserStartIndex(prompt: LanguageModelV3Prompt): number | undefined {
+  const msgs = prompt.filter((m) => m.role !== "system");
+  let i = msgs.length;
+  while (i > 0 && msgs[i - 1]!.role === "user") i--;
+  return i < msgs.length ? i : undefined;
+}
+
 function textBlocksBytes(blocks: AcpContentBlock[]): number {
   let total = 0;
   let count = 0;
@@ -478,11 +497,34 @@ function toolResultsOf(msgs: LanguageModelV3Message[]) {
   return results;
 }
 
+export function canResumeSession(
+  record: SessionRecord | undefined,
+  prompt: LanguageModelV3Prompt,
+  fingerprint: string,
+): boolean {
+  if (!record || record.fingerprint !== fingerprint || record.messageHashes.length === 0) return false;
+  const msgs = prompt.filter((m) => m.role !== "system");
+  const hashes = record.messageHashes;
+  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
+  if (record.interrupted) {
+    const submitted = record.submittedHashes;
+    if (!submitted || submitted.length === 0) return false;
+    if (submitted.length > msgs.length || !submitted.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
+    if (msgs.length <= hashes.length) return false;
+  } else if (record.pendingTurn) {
+    if (typeof record.deliveredCount !== "number") return false;
+    const startIdx = Math.min(record.deliveredCount, hashes.length);
+    if (msgs.length <= startIdx) return false;
+  }
+  return true;
+}
+
 export function decideSync(
   record: SessionRecord | undefined,
   prompt: LanguageModelV3Prompt,
   fingerprint: string,
   maxBytes: number = MAX_PROMPT_BYTES,
+  options?: { recoverPendingTurn?: boolean },
 ): SyncDecision {
   const msgs = prompt.filter((m) => m.role !== "system");
   if (!record) return { kind: "fresh", blocks: historyBlocks(msgs, maxBytes) };
@@ -492,6 +534,14 @@ export function decideSync(
     hashes.length <= msgs.length && hashes.every((h, i) => hashMessage(msgs[i]!) === h);
   if (record.fingerprint !== fingerprint || !isPrefix) {
     return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
+  }
+
+  if (options?.recoverPendingTurn && record.pendingTurn) {
+    if (typeof record.deliveredCount !== "number") {
+      return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
+    }
+    const startIdx = Math.min(record.deliveredCount, hashes.length);
+    return { kind: "catch-up", blocks: historyBlocks(msgs.slice(startIdx), maxBytes) };
   }
 
   const afterPrefix = msgs.slice(hashes.length);
