@@ -215,6 +215,15 @@ describe("McpBridge", () => {
     expect(pending.size).toBe(0);
   });
 
+  it("abandonById moves an early result to the late results", () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
+    expect(pending.resolve("t1", { text: "early", isError: false })).toBe(true);
+    expect(pending.abandonById("t1")).toBe(true);
+    expect(pending.takeLateResults()).toEqual([{ callId: "t1", outcome: { text: "early", isError: false } }]);
+    expect(pending.size).toBe(0);
+  });
+
   it("tool_summary_passes_validation_with_strict_schema", async () => {
     const { pending, client } = await setup();
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
