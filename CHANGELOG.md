@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.5.29](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.28...1.5.29) (2026-12-11)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.5.29 ([bb96f58](https://github.com/anthonyhaussman/opencode-agy-auth/commit/bb96f58317a7838de836770cfecb6e765385d8cb))
+
+
+### Bug Fixes
+
+* **acp:** harden interrupted and pendingTurn session resume edge cases ([1586255](https://github.com/anthonyhaussman/opencode-agy-auth/commit/15862554a6d3827292bb4e7894db2824c9e4d712))
+* **acp:** hold bridge tool-call parts until parked and drop unparked calls ([b46c981](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b46c98198f52b42523eb6963931a41ca4cead2a5))
+* **acp:** ignore terminal-on-arrival bridge calls and flush parked calls in issue order ([66f418a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/66f418a5b1f93f3c268b36939b9ad3dca0077a73))
+* **acp:** only dispose on own location.shutdown ([8371311](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8371311ce947b4bf72889deff4fa4587c8c599f5)), closes [#260](https://github.com/anthonyhaussman/opencode-agy-auth/issues/260)
+* **acp:** resume interrupted and pendingTurn sessions to preserve prompt cache ([a5ee157](https://github.com/anthonyhaussman/opencode-agy-auth/commit/a5ee157a68679ec0f53de3e9b1433e038e4d1169))
+* **acp:** spread prev record in markInterrupted and cover abort-while-paused live ([50bff71](https://github.com/anthonyhaussman/opencode-agy-auth/commit/50bff710cfa8b5bf8b60d9875a4ec73e16dfed58))
+
+
+### Refactor
+
+* **acp:** address review feedback on abandonById and cleanupOnSettle ([0f10303](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0f10303430cde868d3fcc3168d40909b87ddc8da))
+
+
+### Documentation
+
+* **acp:** record interrupted and pendingTurn resume evidence ([8ec88b9](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8ec88b9c19546234795ceaad561722882c667d58))
+* **acp:** record unparked bridge tool call handling ([6ddd781](https://github.com/anthonyhaussman/opencode-agy-auth/commit/6ddd7816bda81c117e90383d1e182bd0181f496b))
+
+
+### Tests
+
+* **acp:** reproduce unparked bridge tool calls poisoning settled turns ([decfebc](https://github.com/anthonyhaussman/opencode-agy-auth/commit/decfebc053af393f328bc19ce854888ca3e33edf))
+* **acp:** wait for permission reply in round trip ([1cf2e2a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/1cf2e2aa46db35249cbb9538615c10ec09ef49d0))
+
 ## [1.5.28](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.27...1.5.28) (2026-12-10)
 
 
