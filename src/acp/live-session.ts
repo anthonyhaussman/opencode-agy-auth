@@ -516,12 +516,18 @@ export class LiveSession implements PoolEntry {
     };
     turn.done = this.proc.prompt(sessionId, blocks).then(
       (result) => {
-        cleanupOnSettle();
-        turn.settled = { result };
+        try {
+          cleanupOnSettle();
+        } finally {
+          turn.settled = { result };
+        }
       },
       (error) => {
-        cleanupOnSettle();
-        turn.settled = { error };
+        try {
+          cleanupOnSettle();
+        } finally {
+          turn.settled = { error };
+        }
       },
     );
     void turn.done.finally(() => {

@@ -136,14 +136,8 @@ export class PendingTools {
   abandon(toolName: string, input: unknown): void {
     const entry = this.find(toolName, input);
     if (!entry) return;
-    entry.claimed = true;
     this.opts.onClaim?.(entry.callId);
-    if (entry.early) {
-      this.entries.delete(entry.callId);
-      this.late.push({ callId: entry.callId, outcome: entry.early });
-      return;
-    }
-    entry.timedOut = true;
+    this.abandonEntry(entry);
   }
 
   /**
@@ -153,14 +147,18 @@ export class PendingTools {
   abandonById(callId: string): boolean {
     const entry = this.entries.get(callId);
     if (!entry || entry.claimed) return false;
+    this.abandonEntry(entry);
+    return true;
+  }
+
+  private abandonEntry(entry: Entry): void {
     entry.claimed = true;
     if (entry.early) {
-      this.entries.delete(callId);
-      this.late.push({ callId, outcome: entry.early });
-      return true;
+      this.entries.delete(entry.callId);
+      this.late.push({ callId: entry.callId, outcome: entry.early });
+      return;
     }
     entry.timedOut = true;
-    return true;
   }
 
   /** Removes an expected call that agy abandoned before ever parking or claiming it. */
