@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.5.28](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.27...1.5.28) (2026-12-10)
+
+
+### Features
+
+* **acp:** add session/fork and disable warming ([8ab977d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8ab977d91c529a0c705229eda0f280644057e1bf))
+* **acp:** make bridge tool timeout configurable ([37b19ec](https://github.com/anthonyhaussman/opencode-agy-auth/commit/37b19ec4a132f130bf236d43741147a0b4a9d013)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* **acp:** resolve bridge tool timeout from options and env ([d063edf](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d063edf7939282f7319e998a0ff99a3de6666cd8))
+* **agy:** bump agy CLI to v1.5.28 ([e0fd578](https://github.com/anthonyhaussman/opencode-agy-auth/commit/e0fd578fec4b0b66252594f617e85cadf0884148))
+
+
+### Bug Fixes
+
+* **acp:** hint OpenCode read on stale read_file calls ([87686a4](https://github.com/anthonyhaussman/opencode-agy-auth/commit/87686a4115ed237e4a6bcc3805a942c5a7e07e22)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* **acp:** reconcile usage and cache accounting ([7754631](https://github.com/anthonyhaussman/opencode-agy-auth/commit/775463100102007d0b9669d8a130421e63dd046f))
+* **acp:** reject agy read_file so OpenCode gates reads ([49b5602](https://github.com/anthonyhaussman/opencode-agy-auth/commit/49b560236588752f3afdf57497991e4039db67c4)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* **agy-plugin:** drop built-in read_file from opencode agent ([9275853](https://github.com/anthonyhaussman/opencode-agy-auth/commit/927585359e2f223d6a421431a993839b329b1872)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+
+
+### Documentation
+
+* **acp:** point read hints at OpenCode read ([cdf910f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/cdf910fad2a5eebf2180f753f45b68de201f4f4c)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* record read gating spike and agent rules ([a6d9e15](https://github.com/anthonyhaussman/opencode-agy-auth/commit/a6d9e153f8f8a5e2faff0d3b04449671d83d4c5e)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+
+
+### Build System
+
+* **deps:** bump actions/setup-node from 7.1.0 to 7.2.0 ([0d7127a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0d7127a544244225fbdc132fcee0dd72c90a85db))
+
 ## [1.5.27](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.26...1.5.27) (2026-12-09)
 
 

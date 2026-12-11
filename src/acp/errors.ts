@@ -94,7 +94,7 @@ export function classifyAgyError(e: unknown): { code: AgyErrorCode; message: str
   }
   if (/agy acp exited/i.test(text)) return { code: "crash", message: `agy crashed: ${text}` };
   if (
-    /RESOURCE_EXHAUSTED|\bcode"?\s*[:=]?\s*429\b|\b429\b.*(?:too many requests|rate.?limit|quota)|rate.?limit(?:ed)?|quota exceeded|usage limit reached/i.test(
+    /RESOURCE_EXHAUSTED|\bcode"?\s*[:=]?\s*429\b|\b429\b.*(?:too many requests|rate.?limit|quota)|rate.?limit(?:ed)?|quota[ _]exceeded|usage limit reached/i.test(
       text,
     )
   ) {
