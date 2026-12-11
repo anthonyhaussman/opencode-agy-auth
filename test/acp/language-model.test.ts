@@ -511,6 +511,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(f1.finishReason.unified).toBe("tool-calls");
     expect(f1.usage.inputTokens.total).toBeUndefined();
     expect(f1.usage.outputTokens.total).toBeUndefined();
+    await waitFor(() => permissionReplies(h).length === 1);
     expect(permissionReplies(h)).toEqual([{ outcome: "selected", optionId: "allow" }]);
 
     const second = await run(
