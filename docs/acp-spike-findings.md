@@ -527,3 +527,13 @@ Date: 2026-12-11. Restart while paused probed live on `agy 1.5.27` and `agy 1.5.
 - Each OpenCode location runs its own plugin instance, but `ctx.event.subscribe` is host-wide: every instance receives every `location.shutdown`. The `@opencode/schema` 2.4.6 event carries `location: { directory, workspaceID? }` at the top level, not in `data`.
 - Before the fix, evicting one idle location (or `DELETE /api/debug/location`) disposed the `google-agy-acp` registration in every loaded location until reload.
 - `register.ts` now disposes only when `event.location` matches `ctx.location` (resolved directory and `workspaceID`). An event or context without a directory still counts as own, so hosts that omit `location` keep the old behaviour. `location.reload` emits `location.shutdown` for each location, so every instance still cleans up.
+
+## Unparked bridge tool calls (PR #259)
+
+Date: 2026-12-11. Source: PR #259 and its unit tests in `test/acp/language-model.test.ts` and `test/acp/mcp-bridge.test.ts`. Not reproduced in a live probe.
+
+- agy can emit a bridge `tool_call` (`call_mcp_tool`) and never park it: it neither sends `session/request_permission` for the call nor calls the MCP bridge. The call can arrive already `failed` or `completed`, can turn `failed` or `completed` in a later `tool_call_update`, or can stay open until `session/prompt` settles.
+- Before the fix, each such call reached OpenCode as a `tool-call` part. The step finished with `tool-calls`, OpenCode ran tools agy had abandoned, the next step came back as an empty reply, and the `PendingTools` entries leaked.
+- `live-session.ts` now holds bridge `tool-call` parts in `LiveTurn.pendingBridgeParts` and releases them in issue order once agy parks the call, either through a permission request or an MCP claim. A held call that turns `failed` or `completed` is removed from `PendingTools` and `callOrder`. A bridge `tool_call` that arrives already terminal never reaches OpenCode.
+- When `session/prompt` settles, held calls are dropped. Parked calls that agy never claimed go through `PendingTools.abandonById`, so OpenCode's result is delivered later as a late result.
+- The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes on `agy 1.5.29` with this PR merged into main, but it does not trigger this case. On an agy bump, rely on the unit tests for it.
