@@ -521,3 +521,9 @@ Date: 2026-12-11. Restart while paused probed live on `agy 1.5.27` and `agy 1.5.
 - Fallbacks: an interrupted record whose `submittedHashes` are not a prefix of the prompt, or that has deferred steering not yet sent, opens `session/new` with full replay. A failed `session/resume` still falls back to `session/new`.
 - Live suite (`AGY_ACP_LIVE=1`, 6 tests, including both restart cases) passes in 95.17 s on `agy 1.5.28` with this PR merged into main.
 - Not probed below `agy 1.5.27`; `MIN_AGY_VERSION` stays `1.5.10` because resume errors fall back to `session/new`.
+
+## `location.shutdown` scope (OpenCode 2.4.5, issue #260)
+
+- Each OpenCode location runs its own plugin instance, but `ctx.event.subscribe` is host-wide: every instance receives every `location.shutdown`. The `@opencode/schema` 2.4.6 event carries `location: { directory, workspaceID? }` at the top level, not in `data`.
+- Before the fix, evicting one idle location (or `DELETE /api/debug/location`) disposed the `google-agy-acp` registration in every loaded location until reload.
+- `register.ts` now disposes only when `event.location` matches `ctx.location` (resolved directory and `workspaceID`). An event or context without a directory still counts as own, so hosts that omit `location` keep the old behaviour. `location.reload` emits `location.shutdown` for each location, so every instance still cleans up.
