@@ -67,7 +67,12 @@ export type AcpSessionUpdate =
   | { sessionUpdate: "agent_thought_chunk"; content: { type: string; text?: string } }
   | ({ sessionUpdate: "tool_call" } & AcpToolCall)
   | ({ sessionUpdate: "tool_call_update" } & AcpToolCall)
-  | { sessionUpdate: "usage_update"; used: number; size: number }
+  | {
+      sessionUpdate: "usage_update";
+      used: number;
+      size: number;
+      _meta?: { antigravity?: { turnUsage?: AcpUsage } };
+    }
   | { sessionUpdate: "session_info_update"; title?: string }
   | { sessionUpdate: "available_commands_update"; availableCommands?: unknown[] }
   | { sessionUpdate: "current_mode_update"; currentModeId?: string }

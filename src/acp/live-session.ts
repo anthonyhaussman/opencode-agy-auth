@@ -83,6 +83,16 @@ class Signal {
   }
 }
 
+const USAGE_FIELDS = [
+  "inputTokens",
+  "cachedReadTokens",
+  "cachedWriteTokens",
+  "outputTokens",
+  "thoughtTokens",
+] as const;
+
+type UsageField = (typeof USAGE_FIELDS)[number];
+
 /** One agy `session/prompt`; it can outlive a single doStream (open across tool calls). */
 export class LiveTurn {
   readonly queue: TurnEvent[] = [];
@@ -106,10 +116,16 @@ export class LiveTurn {
   contextUsed?: number;
   /** Unemitted positive `usage_update.used` awaiting the next `tool-calls` step. */
   pendingStepUsed?: number;
-  /** Cumulative non-cached input tokens emitted across `tool-calls` steps in this turn. */
-  emittedInput = 0;
-  /** Cumulative cached-read tokens emitted across `tool-calls` steps in this turn. */
-  emittedCacheRead = 0;
+  /** Unemitted cumulative `usage_update._meta.antigravity.turnUsage` awaiting the next `tool-calls` step. */
+  pendingStepTurnUsage?: AcpUsage;
+  /** Cumulative token counts already emitted across `tool-calls` steps in this turn. */
+  readonly emittedUsage: Record<UsageField, number> = {
+    inputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    outputTokens: 0,
+    thoughtTokens: 0,
+  };
 
   constructor(idPrefix = "") {
     this.mapper = new StreamMapper(idPrefix);
@@ -149,6 +165,22 @@ function validContextLimit(u: AcpSessionUpdate): number | undefined {
   return u.sessionUpdate === "usage_update" && typeof u.size === "number" && Number.isFinite(u.size) && u.size > 0
     ? u.size
     : undefined;
+}
+
+function validTurnUsage(u: AcpSessionUpdate): AcpUsage | undefined {
+  if (u.sessionUpdate !== "usage_update") return undefined;
+  const raw = u._meta?.antigravity?.turnUsage;
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: AcpUsage = {};
+  let hasPositive = false;
+  for (const key of USAGE_FIELDS) {
+    const v = raw[key];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+      out[key] = v;
+      if (v > 0) hasPositive = true;
+    }
+  }
+  return hasPositive ? out : undefined;
 }
 
 /** agy process + MCP bridge + agy session for one OpenCode session. */
@@ -292,10 +324,27 @@ export class LiveSession implements PoolEntry {
   }
 
   /**
-   * Consumes the unemitted `usage_update.used` for a `tool-calls` pause.
-   * Subsequent calls in the same parallel batch (no new `usage_update`) emit empty usage.
+   * Consumes the unemitted `usage_update` for a `tool-calls` pause.
+   * Prefers exact cumulative `_meta.antigravity.turnUsage` deltas (agy >= 1.5.30) and falls back
+   * to the `usage_update.used` heuristic on older agy versions. Subsequent calls in the same
+   * parallel batch (no new `usage_update`) emit empty usage.
    */
   takeStepUsage(turn: LiveTurn): LanguageModelV3Usage {
+    const turnUsage = turn.pendingStepTurnUsage;
+    if (turnUsage) {
+      turn.pendingStepTurnUsage = undefined;
+      turn.pendingStepUsed = undefined;
+      this.recordContextUsed(turn.contextUsed);
+      const delta: AcpUsage = {};
+      for (const key of USAGE_FIELDS) {
+        const value = turnUsage[key];
+        if (value === undefined) continue;
+        const step = Math.max(0, value - turn.emittedUsage[key]);
+        turn.emittedUsage[key] += step;
+        delta[key] = step;
+      }
+      return mapUsage(delta);
+    }
     const used = turn.pendingStepUsed;
     if (used === undefined) return mapUsage(undefined);
     turn.pendingStepUsed = undefined;
@@ -304,8 +353,8 @@ export class LiveSession implements PoolEntry {
       this.lastContextUsed > 0 && now - this.lastContextAt <= PROMPT_CACHE_TTL_MS ? this.lastContextUsed : 0;
     const cacheRead = Math.min(prevUsed, used);
     const inputTokens = used - cacheRead;
-    turn.emittedInput += inputTokens;
-    turn.emittedCacheRead += cacheRead;
+    turn.emittedUsage.inputTokens += inputTokens;
+    turn.emittedUsage.cachedReadTokens += cacheRead;
     this.lastContextUsed = used;
     this.lastContextAt = now;
     return mapUsage({
@@ -321,15 +370,12 @@ export class LiveSession implements PoolEntry {
   reconcileTurnUsage(turn: LiveTurn, usage?: AcpUsage): LanguageModelV3Usage {
     this.recordContextUsed(turn.contextUsed);
     if (!usage) return mapUsage(undefined);
-    return mapUsage({
-      ...usage,
-      ...(usage.inputTokens !== undefined
-        ? { inputTokens: Math.max(0, usage.inputTokens - turn.emittedInput) }
-        : {}),
-      ...(usage.cachedReadTokens !== undefined
-        ? { cachedReadTokens: Math.max(0, usage.cachedReadTokens - turn.emittedCacheRead) }
-        : {}),
-    });
+    const residual: AcpUsage = { ...usage };
+    for (const key of USAGE_FIELDS) {
+      const value = usage[key];
+      if (value !== undefined) residual[key] = Math.max(0, value - turn.emittedUsage[key]);
+    }
+    return mapUsage(residual);
   }
 
   /** Opens a new agy session (closing the current one, if any). */
@@ -474,6 +520,8 @@ export class LiveSession implements PoolEntry {
         turn.contextUsed = u.used;
         if (u.used > 0) turn.pendingStepUsed = u.used;
       }
+      const turnUsage = validTurnUsage(u);
+      if (turnUsage) turn.pendingStepTurnUsage = turnUsage;
       const contextSize = validContextLimit(u);
       if (contextSize !== undefined) {
         const modelId = this.currentModelId ?? this.config.session.modelId;
