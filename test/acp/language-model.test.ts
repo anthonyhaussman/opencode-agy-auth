@@ -490,6 +490,283 @@ describe("AgyAcpLanguageModel", () => {
     expect(f2.usage.inputTokens).toEqual({ total: 6000, noCache: 6000, cacheRead: undefined, cacheWrite: undefined });
   });
 
+  it("uses usage_update._meta.antigravity.turnUsage deltas across tool-call steps and reconciles exact totals", async () => {
+    const turnUsageUpdate = (used: number, turnUsage?: Record<string, unknown>) => ({
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "usage_update",
+          used,
+          size: 1048576,
+          ...(turnUsage ? { _meta: { antigravity: { turnUsage } } } : {}),
+        },
+      },
+    });
+    const round1 = {
+      inputTokens: 5852,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 100,
+      outputTokens: 136,
+      thoughtTokens: 93,
+      totalTokens: 6088,
+    };
+    const round2 = {
+      inputTokens: 8259,
+      cachedReadTokens: 3607,
+      cachedWriteTokens: 150,
+      outputTokens: 194,
+      thoughtTokens: 109,
+      totalTokens: 12210,
+    };
+    const round3 = {
+      inputTokens: 10392,
+      cachedReadTokens: 7572,
+      cachedWriteTokens: 150,
+      outputTokens: 204,
+      thoughtTokens: 117,
+      totalTokens: 18318,
+    };
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [turnUsageUpdate(0), turnUsageUpdate(5988, round1)],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        rounds: [
+          { notify: [turnUsageUpdate(6072, round2)], callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" } },
+          { notify: [turnUsageUpdate(6108, round3), chunk("done")] },
+        ],
+        reply: { stopReason: "end_turn", usage: round3 },
+      },
+    ]);
+    const h1 = [user("read a and b")];
+    const s1 = finishOf(await run(h, opts(h1, { tools: [READ_TOOL] })));
+    expect(s1.finishReason.unified).toBe("tool-calls");
+    expect(s1.usage.inputTokens).toEqual({ total: 5952, noCache: 5852, cacheRead: 0, cacheWrite: 100 });
+    expect(s1.usage.outputTokens).toEqual({ total: 136, text: 43, reasoning: 93 });
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const s2 = finishOf(await run(h, opts(h2, { tools: [READ_TOOL] })));
+    expect(s2.finishReason.unified).toBe("tool-calls");
+    expect(s2.usage.inputTokens).toEqual({ total: 6064, noCache: 2407, cacheRead: 3607, cacheWrite: 50 });
+    expect(s2.usage.outputTokens).toEqual({ total: 58, text: 42, reasoning: 16 });
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const s3 = finishOf(await run(h, opts(h3, { tools: [READ_TOOL] })));
+    expect(s3.finishReason.unified).toBe("stop");
+    expect(s3.usage.inputTokens).toEqual({ total: 6098, noCache: 2133, cacheRead: 3965, cacheWrite: 0 });
+    expect(s3.usage.outputTokens).toEqual({ total: 10, text: 2, reasoning: 8 });
+  });
+
+  it("emits empty usage for subsequent parallel tool calls after consuming turnUsage", async () => {
+    const turnUsageUpdate = (used: number, turnUsage: Record<string, unknown>) => ({
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: { sessionUpdate: "usage_update", used, size: 1048576, _meta: { antigravity: { turnUsage } } },
+      },
+    });
+    const round1 = { inputTokens: 4000, cachedReadTokens: 1000, outputTokens: 80, thoughtTokens: 30 };
+    const round2 = { inputTokens: 5200, cachedReadTokens: 5000, outputTokens: 110, thoughtTokens: 40 };
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [turnUsageUpdate(5080, round1)],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        rounds: [
+          { callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" } },
+          { notify: [turnUsageUpdate(5230, round2), chunk("done")] },
+        ],
+        reply: { stopReason: "end_turn", usage: round2 },
+      },
+    ]);
+    const h1 = [user("read a and b")];
+    const s1 = finishOf(await run(h, opts(h1, { tools: [READ_TOOL] })));
+    expect(s1.usage.inputTokens).toEqual({ total: 5000, noCache: 4000, cacheRead: 1000, cacheWrite: undefined });
+    expect(s1.usage.outputTokens).toEqual({ total: 80, text: 50, reasoning: 30 });
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const s2 = finishOf(await run(h, opts(h2, { tools: [READ_TOOL] })));
+    expect(s2.finishReason.unified).toBe("tool-calls");
+    expect(s2.usage.inputTokens).toEqual({
+      total: undefined,
+      noCache: undefined,
+      cacheRead: undefined,
+      cacheWrite: undefined,
+    });
+    expect(s2.usage.outputTokens).toEqual({ total: undefined, text: undefined, reasoning: undefined });
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const s3 = finishOf(await run(h, opts(h3, { tools: [READ_TOOL] })));
+    expect(s3.finishReason.unified).toBe("stop");
+    expect(s3.usage.inputTokens).toEqual({ total: 5200, noCache: 1200, cacheRead: 4000, cacheWrite: undefined });
+    expect(s3.usage.outputTokens).toEqual({ total: 30, text: 20, reasoning: 10 });
+  });
+
+  it("coalesces multiple turnUsage updates before a pause and resets counters on the next turn", async () => {
+    const turnUsageUpdate = (used: number, turnUsage: Record<string, unknown>) => ({
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: { sessionUpdate: "usage_update", used, size: 1048576, _meta: { antigravity: { turnUsage } } },
+      },
+    });
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [
+          turnUsageUpdate(3000, { inputTokens: 2900, cachedReadTokens: 0, outputTokens: 100, thoughtTokens: 40 }),
+          turnUsageUpdate(3500, { inputTokens: 3400, cachedReadTokens: 2800, outputTokens: 150, thoughtTokens: 60 }),
+        ],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        rounds: [
+          {
+            notify: [
+              turnUsageUpdate(3600, { inputTokens: 3800, cachedReadTokens: 6000, outputTokens: 180, thoughtTokens: 70 }),
+              chunk("first"),
+            ],
+          },
+        ],
+        reply: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 3800, cachedReadTokens: 6000, outputTokens: 180, thoughtTokens: 70 },
+        },
+      },
+      {
+        expect: "session/prompt",
+        notify: [
+          turnUsageUpdate(4000, { inputTokens: 800, cachedReadTokens: 3150, outputTokens: 50, thoughtTokens: 10 }),
+        ],
+        callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" },
+        rounds: [
+          {
+            notify: [
+              turnUsageUpdate(4100, { inputTokens: 1100, cachedReadTokens: 6950, outputTokens: 75, thoughtTokens: 15 }),
+              chunk("second"),
+            ],
+          },
+        ],
+        reply: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 1100, cachedReadTokens: 6950, outputTokens: 75, thoughtTokens: 15 },
+        },
+      },
+    ]);
+
+    const t1a = [user("read a")];
+    const f1a = finishOf(await run(h, opts(t1a, { tools: [READ_TOOL] })));
+    expect(f1a.usage.inputTokens).toEqual({ total: 6200, noCache: 3400, cacheRead: 2800, cacheWrite: undefined });
+    expect(f1a.usage.outputTokens).toEqual({ total: 150, text: 90, reasoning: 60 });
+
+    const t1b = [...t1a, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const f1b = finishOf(await run(h, opts(t1b, { tools: [READ_TOOL] })));
+    expect(f1b.usage.inputTokens).toEqual({ total: 3600, noCache: 400, cacheRead: 3200, cacheWrite: undefined });
+    expect(f1b.usage.outputTokens).toEqual({ total: 30, text: 20, reasoning: 10 });
+
+    const t2a = [
+      ...t1b,
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "first" }] },
+      user("read b"),
+    ];
+    const f2a = finishOf(await run(h, opts(t2a, { tools: [READ_TOOL] })));
+    expect(f2a.usage.inputTokens).toEqual({ total: 3950, noCache: 800, cacheRead: 3150, cacheWrite: undefined });
+    expect(f2a.usage.outputTokens).toEqual({ total: 50, text: 40, reasoning: 10 });
+
+    const t2b = [...t2a, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const f2b = finishOf(await run(h, opts(t2b, { tools: [READ_TOOL] })));
+    expect(f2b.usage.inputTokens).toEqual({ total: 4100, noCache: 300, cacheRead: 3800, cacheWrite: undefined });
+    expect(f2b.usage.outputTokens).toEqual({ total: 25, text: 20, reasoning: 5 });
+  });
+
+  it("ignores invalid turnUsage metadata and clamps regressive deltas to zero", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        notify: [
+          {
+            method: "session/update",
+            params: {
+              sessionId: "s1",
+              update: {
+                sessionUpdate: "usage_update",
+                used: 4321,
+                size: 1048576,
+                _meta: { antigravity: { turnUsage: { inputTokens: "bad", outputTokens: -5 } } },
+              },
+            },
+          },
+        ],
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        rounds: [
+          {
+            notify: [
+              {
+                method: "session/update",
+                params: {
+                  sessionId: "s1",
+                  update: {
+                    sessionUpdate: "usage_update",
+                    used: 5000,
+                    size: 1048576,
+                    _meta: {
+                      antigravity: {
+                        turnUsage: {
+                          inputTokens: 1000,
+                          cachedReadTokens: 0,
+                          cachedWriteTokens: 20,
+                          outputTokens: 60,
+                          thoughtTokens: 25,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+            callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" },
+          },
+          { notify: [chunk("done")] },
+        ],
+        reply: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 500,
+            cachedReadTokens: 0,
+            cachedWriteTokens: 10,
+            outputTokens: 40,
+            thoughtTokens: 10,
+          },
+        },
+      },
+    ]);
+    const h1 = [user("read a and b")];
+    const s1 = finishOf(await run(h, opts(h1, { tools: [READ_TOOL] })));
+    expect(s1.usage.inputTokens).toEqual({ total: 4321, noCache: 4321, cacheRead: undefined, cacheWrite: undefined });
+    expect(s1.usage.outputTokens.total).toBeUndefined();
+
+    const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "A")];
+    const s2 = finishOf(await run(h, opts(h2, { tools: [READ_TOOL] })));
+    expect(s2.usage.inputTokens).toEqual({ total: 20, noCache: 0, cacheRead: 0, cacheWrite: 20 });
+    expect(s2.usage.outputTokens).toEqual({ total: 60, text: 35, reasoning: 25 });
+
+    const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B")];
+    const s3 = finishOf(await run(h, opts(h3, { tools: [READ_TOOL] })));
+    expect(s3.usage.inputTokens).toEqual({ total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 });
+    expect(s3.usage.outputTokens).toEqual({ total: 0, text: 0, reasoning: 0 });
+  });
+
   it("bridge_tool_round_trip", async () => {
     const h = harness([
       INIT,
