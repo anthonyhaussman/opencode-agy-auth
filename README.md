@@ -107,7 +107,7 @@ The direct Code Assist provider `google-agy`, its `agy_quota` and `agy_quota_sum
 
 ### Quota
 
-For quota in OpenCode, a `google-agy-acp` provider for [`opencode-quota`](https://github.com/slkiser/opencode-quota) is proposed in [anthonyhaussman/opencode-quota#2](https://github.com/anthonyhaussman/opencode-quota/pull/2). It reads `agy -p /usage --output-format json` and shows the weekly and five-hour windows for each model family. You can also run `/usage` in `agy` directly.
+For quota in OpenCode, a `google-agy-acp` provider for [`opencode-quota`](https://github.com/slkiser/opencode-quota) is proposed in [slkiser/opencode-quota#555](https://github.com/slkiser/opencode-quota/pull/555). It reads `agy -p /usage --output-format json` and shows the weekly and five-hour windows for each model family. You can also run `/usage` in `agy` directly.
 
 ## Local Testing
 

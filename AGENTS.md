@@ -2,7 +2,7 @@
 
 OpenCode v2 plugin (OpenCode >= 2.4.0, v2 only) for the Google Gemini Antigravity CLI (`agy`). It registers one provider, `google-agy-acp`, which drives the local `agy acp --agent opencode` binary (agy >= 1.5.10) over ACP. OpenCode tools are bridged to agy over MCP through an agy plugin named `opencode-bridge`.
 
-The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_quota` tools) was removed; do not reintroduce it. Quota lives in the opencode-quota `google-agy-acp` provider ([anthonyhaussman/opencode-quota#2](https://github.com/anthonyhaussman/opencode-quota/pull/2)).
+The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_quota` tools) was removed; do not reintroduce it. Quota lives in the opencode-quota `google-agy-acp` provider ([slkiser/opencode-quota#555](https://github.com/slkiser/opencode-quota/pull/555)).
 
 ## Architecture
 
