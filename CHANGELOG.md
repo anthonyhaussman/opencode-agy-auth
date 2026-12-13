@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.5.30](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.29...1.5.30) (2026-12-13)
+
+
+### Features
+
+* **acp:** consume exact turnUsage step deltas ([eddde12](https://github.com/anthonyhaussman/opencode-agy-auth/commit/eddde12b154a33d7b0f78e6eabcc2bf70a5b030a))
+* **agy:** bump agy CLI to v1.5.30 ([5efb4be](https://github.com/anthonyhaussman/opencode-agy-auth/commit/5efb4be7b739237028ea757a3a14bd4355d8bbca))
+
+
+### Documentation
+
+* **readme:** point quota link to upstream PR ([4297ce8](https://github.com/anthonyhaussman/opencode-agy-auth/commit/4297ce82453bcdb5b7fff4bb9005aaf578592ace))
+
 ## [1.5.29](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.28...1.5.29) (2026-12-11)
 
 
