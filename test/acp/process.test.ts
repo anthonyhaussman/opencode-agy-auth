@@ -233,6 +233,49 @@ describe("AgyAcpProcess", () => {
     expect(t.recv("authenticate")[0].message.params).toEqual({ methodId: "gemini-api-key" });
   });
 
+  it("falls back from oauth-business to oauth-personal when agy omits oauth-business", async () => {
+    const initUnified = {
+      expect: "initialize",
+      reply: {
+        protocolVersion: 1,
+        authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
+      },
+    };
+    const t = setup([initUnified, AUTH], { authMethod: "oauth-business" });
+    await t.start();
+    expect(t.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-personal" });
+  });
+
+  it("keeps oauth-business when advertised, omitted, or when oauth-personal is absent", async () => {
+    const initLegacy = {
+      expect: "initialize",
+      reply: {
+        protocolVersion: 1,
+        authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }],
+      },
+    };
+    const legacy = setup([initLegacy, AUTH], { authMethod: "oauth-business" });
+    await legacy.start();
+    expect(legacy.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+
+    const absent = setup([INIT, AUTH], { authMethod: "oauth-business" });
+    await absent.start();
+    expect(absent.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+
+    const empty = setup([{ expect: "initialize", reply: { protocolVersion: 1, authMethods: [] } }, AUTH], {
+      authMethod: "oauth-business",
+    });
+    await empty.start();
+    expect(empty.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+
+    const keyOnly = setup(
+      [{ expect: "initialize", reply: { protocolVersion: 1, authMethods: [{ id: "gemini-api-key" }] } }, AUTH],
+      { authMethod: "oauth-business" },
+    );
+    await keyOnly.start();
+    expect(keyOnly.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+  });
+
   it("uses default spawn args when none given", async () => {
     await expect(
       AgyAcpProcess.start({ binaryPath: "/nonexistent/agy-bin", cwd: os.tmpdir(), env: process.env }),

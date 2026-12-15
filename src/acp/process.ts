@@ -221,6 +221,24 @@ export function buildAgyEnv(
   return env;
 }
 
+/**
+ * Maps legacy `oauth-business` to `oauth-personal` when agy's `initialize`
+ * advertises unified Google login (`oauth-personal` without `oauth-business`,
+ * agy >= 1.5.29). Leaves all other requests untouched.
+ */
+function resolveAuthMethod(
+  requested: AgyAuthMethod | undefined,
+  advertised: AcpInitializeResult["authMethods"],
+): AgyAuthMethod | undefined {
+  if (!requested) return undefined;
+  if (requested === "oauth-business" && Array.isArray(advertised) && advertised.length > 0) {
+    if (!advertised.some((m) => m.id === "oauth-business") && advertised.some((m) => m.id === "oauth-personal")) {
+      return "oauth-personal";
+    }
+  }
+  return requested;
+}
+
 export class AgyAcpProcess {
   initializeResult: AcpInitializeResult = {};
   readonly exited: Promise<AgyExit>;
@@ -343,7 +361,8 @@ export class AgyAcpProcess {
           clientCapabilities: {},
           clientInfo: { name: "opencode-agy-acp", version: CLIENT_VERSION },
         });
-        if (opts.authMethod) await conn.request("authenticate", { methodId: opts.authMethod });
+        const methodId = resolveAuthMethod(opts.authMethod, proc.initializeResult.authMethods);
+        if (methodId) await conn.request("authenticate", { methodId });
       })();
       handshake.catch(() => {});
       await Promise.race([handshake, timeout]);

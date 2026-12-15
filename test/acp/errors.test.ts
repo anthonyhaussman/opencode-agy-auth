@@ -28,7 +28,8 @@ describe("classifyAgyError", () => {
     expect(classifyAgyError(new Error("Authentication required")).code).toBe("auth_required");
     const e = classifyAgyError(new JsonRpcError(-32000, "nope"));
     expect(e.code).toBe("auth_required");
-    expect(e.message).toContain("agy");
+    expect(e.message).toContain('"agy login"');
+    expect(e.message).toContain('"agy"');
   });
 
   it("classifies -32602 invalid prompt rejections", () => {

@@ -78,7 +78,7 @@ export function classifyAgyError(e: unknown): { code: AgyErrorCode; message: str
   ) {
     return {
       code: "auth_required",
-      message: `agy authentication required (${text}). Sign in by running "agy", or switch the google-agy-acp provider to the Gemini API key or Vertex (Agent Platform) method.`,
+      message: `agy authentication required (${text}). Sign in by running "agy login" (or "agy"), or switch the google-agy-acp provider to the Gemini API key or Vertex (Agent Platform) method.`,
     };
   }
   if (e instanceof JsonRpcError && e.code === JSONRPC_INVALID_PARAMS_CODE && /invalid prompt/i.test(text)) {
