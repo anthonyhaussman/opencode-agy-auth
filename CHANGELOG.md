@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.31](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.30...1.5.31) (2026-12-15)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.5.31 ([578197e](https://github.com/anthonyhaussman/opencode-agy-auth/commit/578197ebfbb11a0f590540630aba900123768cfb))
+
+
+### Documentation
+
+* **agents:** drop antigravity-cli[#1684](https://github.com/anthonyhaussman/opencode-agy-auth/issues/1684) re-check ([b05c555](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b05c555d2de728f939c259fd760bcd134995b79e))
+
 ## [1.5.30](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.29...1.5.30) (2026-12-13)
 
 
