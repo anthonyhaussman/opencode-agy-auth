@@ -75,4 +75,9 @@ describe("README", () => {
     expect(readme).toMatch(/`opencode models`[^\n]*`google-agy-acp\/<model>`/);
     expect(readme).toContain("opencode run --model");
   });
+
+  it("documents external Google login via agy login instead of agy acp --login", () => {
+    expect(readme).toContain("`agy login`");
+    expect(readme).not.toContain("agy acp --login");
+  });
 });

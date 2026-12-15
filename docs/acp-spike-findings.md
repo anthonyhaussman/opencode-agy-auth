@@ -422,6 +422,8 @@ Result: Track D can ship `agy-plugin/agents/opencode-side.md` and keep a warm to
 
 Result: Track D can advertise native OpenCode v2 `type: "command"` auth (`[agyPath, "acp", "--login"]`) when `agy` resolves, with `external` fallback when unavailable.
 
+Note (2026-12-15, issue #271): Superseded. OpenCode v2's `Integration.CommandMethod` spawns the command with `stdin: "ignore"` and stores stdout as `Credential.Key` (there is no `Credential.Command` type; OpenCode's own `claude-agent` integration uses `type: "external"`). In addition, `agy >= 1.5.28` replaced ACP terminal auth with unified `agy login`, causing `agy acp --login` to exit `1` when a unified Google session is active. Google login methods now always register as `type: "external"`.
+
 ## Re-check on agy 1.5.26
 
 Date: 2026-12-08. OpenCode 2.4.6. Audited through ACP and CLI JSON outputs (no direct Code Assist calls).
@@ -581,4 +583,5 @@ Date: 2026-12-15. OpenCode 2.5.1.
 - Restricted agent gating (`agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning plus a new informational "no logo" note): without the bridge, `opencode` exposes only `manage_task`; with the bridge connected, it exposes `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (`read_file` stays absent). `opencode-side` exposes only `manage_task`. The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes in `65.68 s`.
 - Permission shape and sibling deny: bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denying the first of two parallel calls still sends one permission request, emits the sibling as `tool_call` already `status: "failed"` with empty output, and ends the turn with `end_turn`.
 - MCP wait limit: a blocked bridge `tools/call` failed `180.02 s` after the permission grant (`187.70 s` total) with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s; the bridge soft-reply stays 170 s.
+- Auth findings (issue #271): `initialize.authMethods` lists only `oauth-personal`, `gemini-api-key`, and `agent-platform` (`oauth-business` was removed when `agy 1.5.28` introduced unified `agy login`). Live ACP test on `agy 1.5.31` confirmed `authenticate({ methodId: "oauth-personal" })` succeeds while `authenticate({ methodId: "oauth-business" })` fails with JSON-RPC `-32602` (`Unsupported auth method: "oauth-business"`). OpenCode v2 `type: "command"` integration methods run with `stdin: "ignore"` and persist stdout as `Credential.Key`, so Google login uses `type: "external"` (`agy login`, or `agy` on older versions) and `process.ts` maps `oauth-business` to `oauth-personal` whenever `initialize.authMethods` omits `oauth-business` and advertises `oauth-personal`.
 - `MIN_AGY_VERSION` stays `1.5.10`.
