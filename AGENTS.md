@@ -42,8 +42,7 @@ When a new `agy` release lands (`https://github.com/google-antigravity/antigravi
 9. **Dependencies**: invoke the `dependency-upgrade` skill; run `npm outdated`, upgrade, then `npm test`. `@ai-sdk/provider` is pinned to an exact version (`npm ls @ai-sdk/provider` must show one copy). Keep `package.json` ranges at the installed version (`^1.19.6`, not `^1.19.5`, when 1.19.6 is installed).
 10. **Models**: none to register; the provider lists exactly what `agy --output-format stream-json models` returns at runtime.
 11. **ACP gating checks**: the `opencode` agent must still expose only the allowed built-ins plus the bridge tool, and a blocked bridge call must still fail after 3 minutes (180 s MCP timeout). Check that the `opencode` agent (`tools: []`) still lists no `read_file`, and whether a denied built-in still fails its sibling calls and ends the turn with `end_turn` (`language-model.ts` sends one follow-up prompt per step to recover). Update `MIN_AGY_VERSION` in `src/acp/constants.ts` if the minimum moves, record results in `docs/acp-spike-findings.md`, and run `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`.
-12. **Re-check the system prompt 429 ([antigravity-cli#1684](https://github.com/google-antigravity/antigravity-cli/issues/1684))**: the pre-2.4.0 OpenCode Code Mode name of the session move tool (namespace `tools.opencode`, tool `session_move`, joined with a dot) in `session/new` `_meta.antigravity.systemPrompt.append` returns `RESOURCE_EXHAUSTED (code 429)` (OpenCode 2.2.3-2.3.2 send it; 2.4.0 renamed it). Never write the joined name literally in this file: OpenCode loads AGENTS.md into the system prompt, so the literal string makes every `google-agy-acp` prompt in this repo fail with that 429. Build the string at runtime in the repro instead. Run a minimal ACP repro with that append (`bad`) and with `tools.opencode.sessionMove` (`good`), timeout at least 240 s (the 429 arrives after about 160 s on agy 1.5.13 and later). Report the result in step 6. If `bad` now succeeds, ask the user before commenting on the issue, then relax the README note.
-13. **Verify**: `npm install && npm run test:coverage && npm run typecheck && npm run build && npm run smoke:node-import`.
+12. **Verify**: `npm install && npm run test:coverage && npm run typecheck && npm run build && npm run smoke:node-import`.
 
 Prior bump commits: `git log --oneline | grep "bump agy cli"`.
 
@@ -53,7 +52,7 @@ Prior bump commits: `git log --oneline | grep "bump agy cli"`.
 - `src/acp/*` - process pool, JSON-RPC, MCP bridge, permission policy, stream mapping, language model, registration, `constants.ts` (`MIN_AGY_VERSION`, bridge names, allowed built-ins)
 - `agy-plugin/*` - shipped `opencode-bridge` agy plugin (agent `opencode`, MCP server key `bridge`)
 - `docs/acp-spike-findings.md` - verified agy ACP behaviour (tool list, 180 s MCP limit, permission shapes)
-- `README.md` - requirements (`MIN_AGY_VERSION`, OpenCode version, #1684 note), checked by `test/acp/readme.test.ts`
+- `README.md` - requirements (`MIN_AGY_VERSION`, OpenCode version), checked by `test/acp/readme.test.ts`
 
 ## Gotchas
 

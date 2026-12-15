@@ -25,7 +25,6 @@ describe("README", () => {
   it("documents requirements and runtime notes", () => {
     for (const needle of [
       "OpenCode >= 2.4.0",
-      "tools.opencode.session_move",
       "OPENCODE_AGY_PATH",
       "google-agy-acp",
       "170 s",
