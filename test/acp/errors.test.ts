@@ -109,6 +109,13 @@ describe("classifyAgyError", () => {
     expect(classifyAgyError(new JsonRpcError(-32603, "Usage limit reached")).code).toBe("rate_limited");
     // agy 1.5.28 fails NON_RETRYABLE_QUOTA_EXCEEDED immediately instead of retrying it.
     expect(classifyAgyError(new JsonRpcError(-32603, "NON_RETRYABLE_QUOTA_EXCEEDED")).code).toBe("rate_limited");
+    // agy 1.5.32 treats third-party/individual quota reached as hard quota exhaustion without metadata.
+    expect(classifyAgyError(new Error("third-party quota reached"))).toEqual({
+      code: "rate_limited",
+      message: "third-party quota reached",
+    });
+    expect(classifyAgyError(new JsonRpcError(-32603, "Third-party quota reached")).code).toBe("rate_limited");
+    expect(classifyAgyError(new Error("individual quota reached")).code).toBe("rate_limited");
   });
 
   it("keeps tos_disabled, auth_required, and crash ahead of rate_limited and ignores bare 429", () => {

@@ -53,6 +53,9 @@ describe("agy 429 chat text", () => {
     ["\n⚠ 5-hour third-party usage limit reached\n", "5-hour third-party usage limit reached"],
     ["\n⚠ Usage limit reached. Try again later.\n", "Usage limit reached. Try again later."],
     ["\n⚠ NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted\n", "NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted"],
+    ["\n⚠ third-party quota reached\n", "third-party quota reached"],
+    ["\n⚠ Third-party quota reached. Try again later.\n", "Third-party quota reached. Try again later."],
+    ["\n⚠ individual quota reached\n", "individual quota reached"],
   ])("records rolling usage limit warning %j instead of emitting it", (chunkText, expected) => {
     const m = new StreamMapper();
     expect(m.map(msg(chunkText)).parts).toEqual([]);
@@ -63,6 +66,7 @@ describe("agy 429 chat text", () => {
     const m = new StreamMapper();
     expect(m.map(msg("The 5-hour usage limit reached error stops retries.")).parts).toHaveLength(2);
     expect(m.map(msg("\n⚠ Note: check usage limit reached docs\n")).parts).toHaveLength(1);
+    expect(m.map(msg("\n⚠ Note: check third-party quota reached docs\n")).parts).toHaveLength(1);
     expect(m.rateLimit).toBeUndefined();
   });
 
