@@ -974,14 +974,20 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
   });
 
-  it("reports agy's 5-hour usage limit warning as rate_limited without claiming a retry", async () => {
-    const final = "\n⚠ 5-hour usage limit reached\n";
+  it.each([
+    ["\n⚠ 5-hour usage limit reached\n", "agy reported 5-hour usage limit reached. Wait for the quota to reset or switch model."],
+    ["\n⚠ third-party quota reached\n", "agy reported third-party quota reached. Wait for the quota to reset or switch model."],
+    [
+      "\n⚠ NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted\n",
+      "agy reported NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted. Wait for the quota to reset or switch model.",
+    ],
+  ])("reports non-retryable quota warning %j as rate_limited without claiming a retry", async (final, expected) => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk(final)], reply: END }]);
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
     expect(errors[0].error.code).toBe("rate_limited");
-    expect(errors[0].error.message).toBe("agy reported 5-hour usage limit reached. Wait for the quota to reset or switch model.");
+    expect(errors[0].error.message).toBe(expected);
     expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
     expect(finishOf(parts)).toBeUndefined();
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);

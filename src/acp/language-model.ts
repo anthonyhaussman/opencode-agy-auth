@@ -748,7 +748,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (limit !== undefined) {
       await this.markInterrupted(live, turn.inputHashes);
       const detail = /[.!?]$/.test(limit) ? limit : `${limit}.`;
-      const hint = /usage limit reached/i.test(limit)
+      const hint = /usage limit reached|quota reached|NON_RETRYABLE_QUOTA_EXCEEDED/i.test(limit)
         ? "Wait for the quota to reset or switch model."
         : "agy already retried; wait for the quota to reset or switch model.";
       out.error(new AgyAcpError("rate_limited", `agy reported ${detail} ${hint}`));
