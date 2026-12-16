@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.5.32](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.31...1.5.32) (2026-12-16)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.5.32 ([033c76b](https://github.com/anthonyhaussman/opencode-agy-auth/commit/033c76bd74e17e69b66f40680d3cb08d39e95758))
+
+
+### Bug Fixes
+
+* **acp:** classify hard quota reached errors ([7614d51](https://github.com/anthonyhaussman/opencode-agy-auth/commit/7614d51456a5968fe143b1c8d91797d55590eb0e))
+* **acp:** use external auth for Google login ([8116c7f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8116c7fce152b86ac1194797c75cfc76c8cf6440)), closes [#271](https://github.com/anthonyhaussman/opencode-agy-auth/issues/271)
+
 ## [1.5.31](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.30...1.5.31) (2026-12-15)
 
 
