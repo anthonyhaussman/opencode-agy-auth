@@ -80,4 +80,18 @@ describe("README", () => {
     expect(readme).toContain("`agy login`");
     expect(readme).not.toContain("agy acp --login");
   });
+
+  it("documents working quota support via opencode-quota >= v6.4.0", () => {
+    for (const needle of [
+      "@slkiser/opencode-quota",
+      "opencode plugin add @slkiser/opencode-quota",
+      "https://github.com/slkiser/opencode-quota/releases/tag/v6.4.0",
+      "https://github.com/slkiser/opencode-quota/blob/main/docs/readme/providers.md#google-agy-acp",
+      "agy usage --json",
+    ]) {
+      expect(readme, needle).toContain(needle);
+    }
+    expect(readme).not.toContain("slkiser/opencode-quota/pull/555");
+    expect(readme).not.toContain("is proposed in");
+  });
 });

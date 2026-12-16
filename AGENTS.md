@@ -2,7 +2,7 @@
 
 OpenCode v2 plugin (OpenCode >= 2.4.0, v2 only) for the Google Gemini Antigravity CLI (`agy`). It registers one provider, `google-agy-acp`, which drives the local `agy acp --agent opencode` binary (agy >= 1.5.10) over ACP. OpenCode tools are bridged to agy over MCP through an agy plugin named `opencode-bridge`.
 
-The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_quota` tools) was removed; do not reintroduce it. Quota lives in the opencode-quota `google-agy-acp` provider ([slkiser/opencode-quota#555](https://github.com/slkiser/opencode-quota/pull/555)).
+The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_quota` tools) was removed; do not reintroduce it. Quota lives in the [`@slkiser/opencode-quota`](https://github.com/slkiser/opencode-quota) `google-agy-acp` provider (shipped in [v6.4.0](https://github.com/slkiser/opencode-quota/releases/tag/v6.4.0)).
 
 ## Architecture
 
@@ -34,7 +34,7 @@ When a new `agy` release lands (`https://github.com/google-antigravity/antigravi
 1. **Install**: `agy --version` matches the target release.
 2. **Read the release notes**: `https://github.com/google-antigravity/antigravity-cli/releases/tag/<VERSION>` (tag has no `v` prefix). Note protocol changes, new ACP parameters, error handling changes.
 3. **Diff the ACP surface**: from an `AGY_ACP_DEBUG=1` log of one prompt, compare `initialize` / `authenticate` responses, `session/new` `_meta` keys, permission request shapes, the `opencode` agent tool list, and error and 429 reporting against the previous version.
-4. **Check quota and errors**: the `authenticate` response carries the quota tier; 429 or retry messages arrive as `agent_message_chunk` updates. Check `agy -p /usage --output-format json` still matches what the opencode-quota `google-agy-acp` provider parses (`command.data.groups[].buckets[]` with `window`, `remaining_fraction`, `reset_time`).
+4. **Check quota and errors**: the `authenticate` response carries the quota tier; 429 or retry messages arrive as `agent_message_chunk` updates. Check `agy usage --json` (primary since agy 1.5.22) and `agy -p /usage --output-format json` (legacy fallback) still match what the opencode-quota `google-agy-acp` provider parses (`groups[].buckets[]` or `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, `reset_time`).
 5. **Reconcile** against the [Surface review checklist](#surface-review-checklist).
 6. **Report findings** to the user: actionable protocol changes, or evidence that the changes are client-only.
 7. **Implement** any adjustments from steps 2-6, with tests, before bumping.
