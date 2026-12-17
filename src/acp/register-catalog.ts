@@ -152,31 +152,48 @@ export async function registerCatalog(
   pkg: string,
   models: () => AcpModelInfo[],
 ): Promise<OpenCodeV2Registration[]> {
-  const provider = (editor: any) => editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
+  const applyModels = (target: any): boolean => {
+    if (typeof target?.update !== "function") return false;
+    for (const info of models()) {
+      target.update(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
+    }
+    return true;
+  };
+  // Register models in provider.transform (`editor.models.update`, OpenCode >= 2.4.0) so built-in
+  // pre-plugin model transforms (e.g. `opencode.provider.claude-context-caps`) and config aliases see
+  // them, falling back to model.transform only when the provider editor lacks `models.update`.
+  let modelsRegisteredInProvider = false;
+  const provider = (editor: any) => {
+    editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
+    modelsRegisteredInProvider = applyModels(editor?.models);
+  };
   const model = (editor: any) => {
-    for (const info of models()) editor?.update?.(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
+    if (modelsRegisteredInProvider) return;
+    applyModels(editor);
   };
   const handles: unknown[] = [];
-  if (ctx.provider?.transform && ctx.model?.transform) {
+  if (ctx.provider?.transform) {
     const providerHandle = await ctx.provider.transform(provider);
     handles.push(providerHandle);
-    try {
-      handles.push(await ctx.model.transform(model));
-    } catch (error) {
-      if (isRegistration(providerHandle)) {
-        try {
-          await providerHandle.dispose();
-        } catch {
-          // Ignore disposer failure so the original transform error propagates.
+    if (ctx.model?.transform) {
+      try {
+        handles.push(await ctx.model.transform(model));
+      } catch (error) {
+        if (isRegistration(providerHandle)) {
+          try {
+            await providerHandle.dispose();
+          } catch {
+            // Ignore disposer failure so the original transform error propagates.
+          }
         }
+        throw error;
       }
-      throw error;
     }
   } else {
     handles.push(
       await ctx.catalog?.transform?.((draft: any) => {
         provider(draft?.provider);
-        model(draft?.model);
+        if (!modelsRegisteredInProvider) applyModels(draft?.model);
       }),
     );
   }

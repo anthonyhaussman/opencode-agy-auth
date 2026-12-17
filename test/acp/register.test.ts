@@ -48,7 +48,7 @@ interface Recorder {
   toasts: any[];
   reload: ReturnType<typeof vi.fn>;
   integrationReload: ReturnType<typeof vi.fn>;
-  apply(): Promise<void>;
+  apply(betweenProviderAndModel?: () => void): Promise<void>;
   sdk(ev: any): Promise<any>;
   hook(name: string): (ev: any) => any;
 }
@@ -72,9 +72,9 @@ afterEach(async () => {
 });
 
 // Default shape: catalog.transform + catalog.reload.
-// `hooks: true` matches the released OpenCode 2.3.x host: provider/model
-// transform + reload, and no catalog key.
-function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: boolean } = {}) {
+// `hooks: true` matches split provider/model transform + reload (no catalog key);
+// `providerModels: true` adds `editor.models.update` on `provider.transform` (OpenCode >= 2.4.0).
+function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: boolean; providerModels?: boolean } = {}) {
   const transforms: { provider: any[]; model: any[]; catalog: any[]; integration: any[] } = {
     provider: [],
     model: [],
@@ -103,11 +103,15 @@ function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: bool
     toasts: [],
     reload: vi.fn(async () => {}),
     integrationReload: vi.fn(async () => {}),
-    async apply() {
+    async apply(betweenProviderAndModel?: () => void) {
       for (const fn of transforms.catalog) {
         await fn({ provider: { update: updateProvider }, model: { update: updateModel } });
       }
-      for (const fn of transforms.provider) await fn({ update: updateProvider });
+      const providerEditor = o.providerModels
+        ? { update: updateProvider, models: { update: updateModel } }
+        : { update: updateProvider };
+      for (const fn of transforms.provider) await fn(providerEditor);
+      betweenProviderAndModel?.();
       for (const fn of transforms.model) await fn({ update: updateModel });
       if (transforms.integration.length > 0) rec.methods = [];
       for (const fn of transforms.integration) {
@@ -626,10 +630,63 @@ describe("registerAgyAcpProvider: catalog", () => {
     const reg = await register(ctx);
     reg.deps.onModels!(MODELS);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
-    expect(rec.reload.mock.calls.map((c) => c[0]).sort()).toEqual(["model", "provider"]);
+    expect(rec.reload.mock.calls.map((c) => c[0])).toEqual(["provider", "model"]);
     await rec.apply();
     expect(rec.providers.get(AGY_ACP_PROVIDER_ID).activation).toBe("auto");
     expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`, `${AGY_ACP_PROVIDER_ID}/m-low`]);
+  });
+
+  it("awaits provider.reload before model.reload on split catalog hooks", async () => {
+    const { ctx } = fakeCtx({ hooks: true });
+    const events: string[] = [];
+    let finishProviderReload!: () => void;
+    ctx.provider.reload = vi.fn(async () => {
+      events.push("provider:start");
+      await new Promise<void>((resolve) => {
+        finishProviderReload = resolve;
+      });
+      events.push("provider:end");
+    });
+    ctx.model.reload = vi.fn(async () => {
+      events.push("model:start");
+    });
+
+    const reg = await register(ctx);
+    reg.deps.onModels!(MODELS);
+    await vi.waitFor(() => expect(ctx.provider.reload).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(events).toEqual(["provider:start"]);
+
+    finishProviderReload();
+    await vi.waitFor(() => expect(ctx.model.reload).toHaveBeenCalledTimes(1));
+    expect(events).toEqual(["provider:start", "provider:end", "model:start"]);
+  });
+
+  it("registers models in provider.transform on OpenCode >= 2.4 hosts so pre-plugin model caps survive", async () => {
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true });
+    const claudeModel = { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" };
+    const geminiModel = { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" };
+    const listModels = vi.fn(async () => ({ models: [claudeModel, geminiModel], recognized: true }));
+    const reg = await register(ctx, { listModels });
+    await reg.modelsReady;
+
+    const applyPreClaudeCaps = () => {
+      for (const m of rec.models.values()) {
+        if (m.family?.startsWith("claude") && m.limit.context > 432_000) {
+          m.limit = { ...m.limit, context: 432_000 };
+        }
+      }
+    };
+
+    await rec.apply(applyPreClaudeCaps);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`).limit.context).toBe(432_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-4-neon-high`).limit.context).toBe(1_048_576);
+
+    // Even after agy reports usage_update.size = 1_000_000, pre-plugin caps still apply and survive model.transform.
+    reg.deps.onContextLimit!("claude-opus-5-5-high", 1_000_000);
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(4));
+    await rec.apply(applyPreClaudeCaps);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`).limit.context).toBe(432_000);
   });
 
   it("advertises capabilities.temperature = false, syncs per-model context limit on onContextLimit, and ignores updates after dispose", async () => {
