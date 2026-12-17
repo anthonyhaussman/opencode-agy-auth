@@ -355,4 +355,134 @@ describe("registerCatalog", () => {
     ).rejects.toThrow("model transform failed");
     expect(throwingDispose).toHaveBeenCalledTimes(1);
   });
+
+  it("registers provider before models via provider editor.models.update and leaves pre-plugin model transforms untouched", async () => {
+    let providerTransform: ((editor: any) => void) | undefined;
+    let modelTransform: ((editor: any) => void) | undefined;
+    const ctx = {
+      provider: { transform: (fn: (editor: any) => void) => void (providerTransform = fn) },
+      model: { transform: (fn: (editor: any) => void) => void (modelTransform = fn) },
+    };
+    const reg = new ModelRegistry(vi.fn(), vi.fn());
+    await reg.set([
+      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    ]);
+    await registerCatalog(ctx, "aisdk:x", () => reg.list());
+
+    const order: string[] = [];
+    const providers = new Map<string, any>();
+    const models = new Map<string, any>();
+    const modelsEditor = {
+      tag: "provider-models",
+      update(this: { tag: string }, pid: string, mid: string, fn: (m: any) => void) {
+        expect(this.tag).toBe("provider-models");
+        order.push(`model:${mid}`);
+        const record: any = { id: mid, providerID: pid };
+        fn(record);
+        models.set(`${pid}/${mid}`, record);
+      },
+    };
+    providerTransform?.({
+      update(pid: string, fn: (p: any) => void) {
+        order.push(`provider:${pid}`);
+        const record: any = { id: pid };
+        fn(record);
+        providers.set(pid, record);
+      },
+      models: modelsEditor,
+    });
+
+    expect(order).toEqual([
+      `provider:${AGY_ACP_PROVIDER_ID}`,
+      "model:claude-opus-5-5-high",
+      "model:gemini-4-neon-high",
+    ]);
+    expect(providers.get(AGY_ACP_PROVIDER_ID).package).toBe("aisdk:x");
+    const claude = models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`);
+    expect(claude.family).toBe("claude");
+    expect(claude.limit).toEqual({ context: DEFAULT_CONTEXT_LIMIT, output: 65_536 });
+
+    // Simulate OpenCode's built-in pre model.transform (opencode.provider.claude-context-caps).
+    claude.limit = { ...claude.limit, context: 432_000 };
+
+    const modelUpdate = vi.fn();
+    modelTransform?.({ update: modelUpdate });
+    expect(modelUpdate).not.toHaveBeenCalled();
+    expect(claude.limit.context).toBe(432_000);
+  });
+
+  it("falls back to model.transform when provider editor lacks models.update", async () => {
+    let providerTransform: ((editor: any) => void) | undefined;
+    let modelTransform: ((editor: any) => void) | undefined;
+    const ctx = {
+      provider: { transform: (fn: (editor: any) => void) => void (providerTransform = fn) },
+      model: { transform: (fn: (editor: any) => void) => void (modelTransform = fn) },
+    };
+    const reg = new ModelRegistry(vi.fn(), vi.fn());
+    await reg.set(A);
+    await registerCatalog(ctx, "aisdk:x", () => reg.list());
+
+    const providerUpdate = vi.fn();
+    providerTransform?.({ update: providerUpdate });
+    expect(providerUpdate).toHaveBeenCalledTimes(1);
+
+    const modelUpdate = vi.fn();
+    modelTransform?.({ update: modelUpdate });
+    expect(modelUpdate.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [AGY_ACP_PROVIDER_ID, "m1"],
+      [AGY_ACP_PROVIDER_ID, "m2"],
+    ]);
+  });
+
+  it("supports provider-only hosts without model.transform", async () => {
+    const providerDispose = vi.fn();
+    let providerTransform: ((editor: any) => void) | undefined;
+    const handles = await registerCatalog(
+      {
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            providerTransform = fn;
+            return { dispose: providerDispose };
+          },
+        },
+      },
+      "aisdk:x",
+      () => A,
+    );
+    expect(handles).toHaveLength(1);
+
+    const providerUpdate = vi.fn();
+    const modelUpdate = vi.fn();
+    providerTransform?.({ update: providerUpdate, models: { update: modelUpdate } });
+    expect(providerUpdate).toHaveBeenCalledTimes(1);
+    expect(modelUpdate.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [AGY_ACP_PROVIDER_ID, "m1"],
+      [AGY_ACP_PROVIDER_ID, "m2"],
+    ]);
+
+    await handles[0]!.dispose();
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses provider.models.update inside catalog.transform when available and skips draft.model.update", async () => {
+    let transform: ((draft: any) => void) | undefined;
+    await registerCatalog(
+      { catalog: { transform: (fn: (draft: any) => void) => void (transform = fn) } },
+      "aisdk:x",
+      () => A,
+    );
+
+    const providerModelsUpdate = vi.fn();
+    const draftModelUpdate = vi.fn();
+    transform?.({
+      provider: { update: vi.fn(), models: { update: providerModelsUpdate } },
+      model: { update: draftModelUpdate },
+    });
+    expect(providerModelsUpdate.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [AGY_ACP_PROVIDER_ID, "m1"],
+      [AGY_ACP_PROVIDER_ID, "m2"],
+    ]);
+    expect(draftModelUpdate).not.toHaveBeenCalled();
+  });
 });

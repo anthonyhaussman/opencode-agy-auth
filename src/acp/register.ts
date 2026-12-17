@@ -508,6 +508,7 @@ function catalogReloader(ctx: OpenCodeV2PluginContext): (() => Promise<void>) | 
   if (typeof catalog?.reload === "function") return async () => void (await catalog.reload!());
   if (typeof provider?.reload !== "function" && typeof model?.reload !== "function") return undefined;
   return async () => {
-    await Promise.all([provider?.reload?.(), model?.reload?.()]);
+    await provider?.reload?.();
+    await model?.reload?.();
   };
 }
