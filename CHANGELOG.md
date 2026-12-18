@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.6.0](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.32...1.6.0) (2026-12-18)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.6.0 ([ad651fb](https://github.com/anthonyhaussman/opencode-agy-auth/commit/ad651fbc01ed3ee48b1b0e139e400017d2bc5b33))
+
+
+### Bug Fixes
+
+* **acp:** register models in provider transform ([f0e58fb](https://github.com/anthonyhaussman/opencode-agy-auth/commit/f0e58fb9d44c3dc4912a84fa2469cadf57766528))
+
+
+### Documentation
+
+* **readme:** document opencode-quota v6.4.0 ([557ce7d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/557ce7d752c17cc62838efc3447f9216e8c76479))
+
+
+### Build System
+
+* **deps:** bump hashgraph-online/ai-plugin-scanner-action ([275e23e](https://github.com/anthonyhaussman/opencode-agy-auth/commit/275e23e33ecffe85f7da9cdaf4812a2b58687f84))
+* **deps:** bump release-please-action to v5.0.3 ([d30eff0](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d30eff0093606248bb90369cf089f1c368c2ebda))
+
 ## [1.5.32](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.31...1.5.32) (2026-12-16)
 
 
