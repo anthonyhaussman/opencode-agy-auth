@@ -9,7 +9,7 @@
       "changelog-path": "CHANGELOG.md",
       "skip-github-release": false,
       "include-v-in-tag": false,
-      "release-as": "1.5.32"
+      "release-as": "1.6.0"
     }
   },
   "changelog-sections": [
