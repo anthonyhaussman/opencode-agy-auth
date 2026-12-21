@@ -141,11 +141,13 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
   }
   if (o.responseFormat?.type === "json") warnings.push({ type: "unsupported", feature: "responseFormat" });
   const tools: BridgeToolDef[] = [];
-  for (const tool of o.tools ?? []) {
-    if (tool.type === "function") {
-      tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema as BridgeToolDef["inputSchema"] });
-    } else {
-      warnings.push({ type: "unsupported", feature: `provider-defined tool ${tool.name}` });
+  if (o.toolChoice?.type !== "none") {
+    for (const tool of o.tools ?? []) {
+      if (tool.type === "function") {
+        tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema as BridgeToolDef["inputSchema"] });
+      } else {
+        warnings.push({ type: "unsupported", feature: `provider-defined tool ${tool.name}` });
+      }
     }
   }
   const system = o.prompt
