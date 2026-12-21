@@ -67,6 +67,77 @@ describe("hashMessage / fingerprintOf", () => {
     expect(m1).toBe(m2);
   });
 
+  it("hashMessage ignores reasoning parts on assistant messages", () => {
+    const plain = hashMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "answer" }],
+    });
+    const withReasoning = hashMessage({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "first thought" },
+        { type: "text", text: "answer" },
+      ],
+    });
+    const withDifferentReasoning = hashMessage({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "completely different thought" },
+        { type: "text", text: "answer" },
+        { type: "reasoning", text: "trailing thought" },
+      ],
+    });
+    expect(withReasoning).toBe(plain);
+    expect(withDifferentReasoning).toBe(plain);
+    expect(
+      hashMessage({
+        role: "assistant",
+        content: [{ type: "reasoning", text: "only reasoning" }],
+      }),
+    ).toBe(hashMessage({ role: "assistant", content: [] }));
+  });
+
+  it("hashMessage coalesces adjacent text parts", () => {
+    const merged = hashMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "hi there" }],
+    });
+    const split = hashMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "hi " },
+        { type: "text", text: "there" },
+      ],
+    });
+    const splitAcrossReasoning = hashMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "hi " },
+        { type: "reasoning", text: "interleaved" },
+        { type: "text", text: "there" },
+      ],
+    });
+    expect(split).toBe(merged);
+    expect(splitAcrossReasoning).toBe(merged);
+    expect(
+      hashMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "" }, { type: "text", text: "" }],
+      }),
+    ).toBe(hashMessage({ role: "assistant", content: [] }));
+
+    const separatedByTool = hashMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "hi " },
+        { type: "tool-call", toolCallId: "c1", toolName: "read", input: { path: "a" } },
+        { type: "text", text: "there" },
+      ],
+    });
+    expect(separatedByTool).not.toBe(merged);
+    expect(hashMessage(sys)).toBe(hashMessage({ role: "system", content: "SYSTEM" }));
+  });
+
   it("fingerprint depends on each input and sorts tools", () => {
     const t1 = { name: "a", inputSchema: {} };
     const t2 = { name: "b", inputSchema: {} };
@@ -1181,6 +1252,31 @@ describe("canResumeSession", () => {
     expect(
       canResumeSession(rec(hist, { pendingTurn: true, deliveredCount: hist.length }), [sys, ...hist], "fp"),
     ).toBe(false);
+  });
+
+  it("canResumeSession and decideSync still match prefix after model switch strips reasoning", () => {
+    const asstWithReasoning: LanguageModelV3Message = {
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "deep thinking" },
+        { type: "text", text: "hello " },
+        { type: "text", text: "world" },
+      ],
+    };
+    const asstStripped: LanguageModelV3Message = {
+      role: "assistant",
+      content: [{ type: "text", text: "hello world" }],
+    };
+    const storedRecord = rec([user("q1"), asstWithReasoning]);
+    const nextPrompt: LanguageModelV3Prompt = [sys, user("q1"), asstStripped, user("q2")];
+
+    expect(canResumeSession(storedRecord, nextPrompt, "fp")).toBe(true);
+    const sync = decideSync(storedRecord, nextPrompt, "fp");
+    expect(sync).toEqual({
+      kind: "continue",
+      blocks: [{ type: "text", text: "q2" }],
+      toolResults: [],
+    });
   });
 });
 
