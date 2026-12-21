@@ -2875,6 +2875,71 @@ describe("AgyAcpLanguageModel", () => {
     expect(promptTexts(h)[1]![0]).toContain("file A");
   });
 
+  it("strips tools and tool index when toolChoice.type is none", async () => {
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
+    const parts = await run(
+      h,
+      opts([system("You are helpful"), user("wrap up")], {
+        tools: [READ_TOOL],
+        toolChoice: { type: "none" },
+      }),
+    );
+    expect(errorsOf(parts)).toHaveLength(0);
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    expect(append).toBe("You are helpful");
+    expect(append).not.toContain("Available tools");
+    const lists = h.bridge("tools/list");
+    expect(lists).toHaveLength(1);
+    expect(lists[0].response.result.tools).toEqual([]);
+  });
+
+  it("stops parked turn immediately when toolChoice.type is none", async () => {
+    const claims = trackClaims();
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            notifyAfter: [chunk("should-not-run")],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("wrap-up-reply", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+
+    const first = await run(h, opts([user("read a")], { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live1 = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live1.pending) >= 1);
+    const disposeSpy = vi.spyOn(live1, "dispose");
+
+    const second = await run(
+      h,
+      opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
+        tools: [READ_TOOL],
+        toolChoice: { type: "none" },
+      }),
+    );
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(h.starts()).toHaveLength(2);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["wrap-up-reply"]);
+    const lists = h.bridge("tools/list");
+    expect(lists).toHaveLength(2);
+    expect(lists[1].response.result.tools).toEqual([]);
+  });
+
   it("does not defer restart when auth or cwd changes mid-turn", async () => {
     const claims = trackClaims();
 
