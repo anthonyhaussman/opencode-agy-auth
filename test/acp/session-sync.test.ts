@@ -11,6 +11,7 @@ import {
   decideSync,
   fingerprintOf,
   hashMessage,
+  isToolMedia,
   renderCheckpoint,
   renderToolIndex,
   trailingUserStartIndex,
@@ -564,6 +565,293 @@ describe("decideSync", () => {
     expect((abortedWithUser.abortedBlocks![0] as any).text).toContain("<conversation-checkpoint>");
     expect((abortedWithUser.abortedBlocks![0] as any).text).toContain("Tool execution aborted");
     expect(abortedWithUser.abortedBlocks![1]).toEqual({ type: "text", text: "try another way" });
+  });
+
+  it("identifies OpenCode lowered tool media user messages with isToolMedia", () => {
+    const mediaMsg: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/png", data: "AA" },
+      ],
+    };
+    const multiMediaMsg: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/png", data: "AA" },
+        { type: "file", mediaType: "application/pdf", data: "BB", filename: "doc.pdf" },
+      ],
+    };
+    expect(isToolMedia(mediaMsg)).toBe(true);
+    expect(isToolMedia(multiMediaMsg)).toBe(true);
+
+    expect(isToolMedia(sys)).toBe(false);
+    expect(isToolMedia(asst("Attached media from tool result:"))).toBe(false);
+    expect(isToolMedia(toolMsg("c1", "read", { type: "text", value: "ok" }))).toBe(false);
+    expect(isToolMedia(user("Attached media from tool result:"))).toBe(false);
+    expect(isToolMedia({ role: "user", content: [] })).toBe(false);
+    expect(
+      isToolMedia({
+        role: "user",
+        content: [
+          { type: "text", text: "Something else:" },
+          { type: "file", mediaType: "image/png", data: "AA" },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isToolMedia({
+        role: "user",
+        content: [
+          { type: "file", mediaType: "image/png", data: "AA" },
+          { type: "file", mediaType: "image/jpeg", data: "BB" },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isToolMedia({
+        role: "user",
+        content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", mediaType: "image/png", data: "AA" },
+          { type: "text", text: "extra user text" },
+        ],
+      }),
+    ).toBe(false);
+  });
+
+  it("folds trailing isToolMedia files into last tool result without overwriting inline images or producing steering blocks", () => {
+    const hist = [user("a")];
+    const mediaMsg: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/jpeg", data: new Uint8Array([1, 2, 3]), filename: "extra.jpg" },
+        { type: "file", mediaType: "application/pdf", data: "UEs=", filename: "report.pdf" },
+        { type: "file", mediaType: "image/png", data: new URL("https://x.test/shot.png") },
+        { type: "file", mediaType: "audio/mpeg", data: new URL("https://x.test/clip.mp3") },
+        { type: "file", mediaType: "application/pdf", data: new URL("https://x.test/doc.pdf") },
+      ],
+    };
+    const inlineTool = toolMsg("c2", "screenshot", {
+      type: "content",
+      value: [
+        { type: "text", text: "shot" },
+        { type: "image-data", data: "INLINE", mediaType: "image/png" },
+      ],
+    });
+    const d = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c1", "read", { type: "text", value: "first" }), inlineTool, mediaMsg],
+      "fp",
+    );
+    expect(d).toEqual({
+      kind: "continue",
+      blocks: [],
+      toolResults: [
+        { toolCallId: "c1", outcome: { text: "first", isError: false } },
+        {
+          toolCallId: "c2",
+          outcome: {
+            text:
+              "shot\n[file omitted: report.pdf]\n[image url: https://x.test/shot.png]\n" +
+              "[audio url: https://x.test/clip.mp3]\n[file url: https://x.test/doc.pdf]",
+            isError: false,
+            images: [
+              { data: "INLINE", mimeType: "image/png" },
+              { data: "AQID", mimeType: "image/jpeg" },
+            ],
+          },
+        },
+      ],
+    });
+
+    // Empty outcome text gets no leading newline and creates images array when absent.
+    const emptyTextTool = toolMsg("c3", "capture", { type: "text", value: "" });
+    const dEmpty = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        emptyTextTool,
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Attached media from tool result:" },
+            { type: "file", mediaType: "text/csv", data: "YQ==", filename: "data.csv" },
+            { type: "file", mediaType: "image/png", data: "QUJD" },
+          ],
+        },
+      ],
+      "fp",
+    );
+    expect(dEmpty).toEqual({
+      kind: "continue",
+      blocks: [],
+      toolResults: [
+        {
+          toolCallId: "c3",
+          outcome: {
+            text: "[file omitted: data.csv]",
+            isError: false,
+            images: [{ data: "QUJD", mimeType: "image/png" }],
+          },
+        },
+      ],
+    });
+
+    // Non-image-only isToolMedia appends fileNote without adding an images property.
+    const dPdfOnly = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        toolMsg("c3b", "read", { type: "text", value: "loaded" }),
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Attached media from tool result:" },
+            { type: "file", mediaType: "application/pdf", data: "UEs=", filename: "spec.pdf" },
+          ],
+        },
+      ],
+      "fp",
+    );
+    expect(dPdfOnly).toEqual({
+      kind: "continue",
+      blocks: [],
+      toolResults: [{ toolCallId: "c3b", outcome: { text: "loaded\n[file omitted: spec.pdf]", isError: false } }],
+    });
+
+    // Empty tool message (no tool-result parts) does not fold isToolMedia.
+    const dNoResults = decideSync(
+      rec(hist),
+      [...hist, { role: "tool", content: [] }, mediaMsg],
+      "fp",
+    );
+    expect(dNoResults.kind).toBe("continue");
+    if (dNoResults.kind !== "continue") throw new Error("expected continue");
+    expect(dNoResults.toolResults).toEqual([]);
+    expect(dNoResults.blocks.length).toBeGreaterThan(0);
+
+    // Aborted tool + trailing isToolMedia still covers the full tail in abortedBlocks.
+    const abortedTool: LanguageModelV3Message = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "c4",
+          toolName: "capture",
+          output: { type: "text", value: "aborted" },
+          providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
+        } as any,
+      ],
+    };
+    const imgMedia: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/png", data: "QUJD", filename: "cap.png" },
+      ],
+    };
+    const dAborted = decideSync(rec(hist), [...hist, abortedTool, imgMedia], "fp");
+    expect(dAborted.kind).toBe("continue");
+    if (dAborted.kind !== "continue") throw new Error("expected continue");
+    expect(dAborted.aborted).toBe(true);
+    expect(dAborted.blocks).toEqual([]);
+    expect(dAborted.toolResults).toEqual([
+      {
+        toolCallId: "c4",
+        outcome: { text: "aborted", isError: true, images: [{ data: "QUJD", mimeType: "image/png" }] },
+      },
+    ]);
+    expect(dAborted.abortedBlocks).toContainEqual({ type: "image", data: "QUJD", mimeType: "image/png" });
+  });
+
+  it("keeps real user steering after tool + isToolMedia as continue blocks", () => {
+    const hist = [user("a")];
+    const mediaMsg: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/png", data: "QUJD" },
+      ],
+    };
+    const d = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c1", "read", { type: "text", value: "ok" }), mediaMsg, user("steer 1"), user("steer 2")],
+      "fp",
+    );
+    expect(d).toEqual({
+      kind: "continue",
+      toolResults: [
+        {
+          toolCallId: "c1",
+          outcome: { text: "ok", isError: false, images: [{ data: "QUJD", mimeType: "image/png" }] },
+        },
+      ],
+      blocks: [
+        { type: "text", text: "steer 1" },
+        { type: "text", text: "steer 2" },
+      ],
+    });
+
+    // Non-user message after tool + isToolMedia still falls back to catch-up.
+    const mixed = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c1", "read", { type: "text", value: "ok" }), mediaMsg, asst("mid"), user("later")],
+      "fp",
+    );
+    expect(mixed.kind).toBe("catch-up");
+  });
+
+  it("renders isToolMedia as [tool] entry in checkpoints instead of [user]", () => {
+    const mediaMsg: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/png", data: "QUJD", filename: "shot.png" },
+      ],
+    };
+    const out = renderCheckpoint([
+      user("goal"),
+      toolMsg("c1", "capture", { type: "text", value: "captured" }),
+      mediaMsg,
+      user("follow-up"),
+    ]);
+    expect(out).toContain("[tool]\nAttached media from tool result:\n[file omitted: shot.png]");
+    expect(out).not.toContain("[user]\nAttached media from tool result:");
+    expect(out).toContain("[user]\ngoal");
+    expect(out).toContain("[user]\nfollow-up");
+  });
+
+  it("prepends Attached image / Attached audio filename note in userBlocks when filename is present", () => {
+    const d = decideSync(
+      undefined,
+      [
+        {
+          role: "user",
+          content: [
+            { type: "file", mediaType: "image/png", filename: "diagram.png", data: new Uint8Array([1, 2, 3]) },
+            { type: "file", mediaType: "audio/wav", filename: "memo.wav", data: "QUJD" },
+            { type: "file", mediaType: "image/jpeg", filename: "   ", data: "REVG" },
+            { type: "file", mediaType: "audio/mpeg", data: "R0hJ" },
+            { type: "file", mediaType: "application/pdf", filename: "spec.pdf", data: "AA" },
+            { type: "file", mediaType: "image/gif", filename: "a.gif", data: new URL("https://x.test/a.gif") },
+          ],
+        },
+      ],
+      "fp",
+    );
+    expect(d.blocks).toEqual([
+      { type: "text", text: "Attached image: diagram.png" },
+      { type: "image", data: "AQID", mimeType: "image/png" },
+      { type: "text", text: "Attached audio: memo.wav" },
+      { type: "audio", data: "QUJD", mimeType: "audio/wav" },
+      { type: "image", data: "REVG", mimeType: "image/jpeg" },
+      { type: "audio", data: "R0hJ", mimeType: "audio/mpeg" },
+      { type: "resource", resource: { uri: "file:///attachments/spec.pdf", mimeType: "application/pdf", blob: "AA" } },
+      { type: "text", text: "[image url: https://x.test/a.gif]" },
+    ]);
   });
 });
 

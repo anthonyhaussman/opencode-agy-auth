@@ -199,12 +199,30 @@ function fileBlock(p: Part): AcpContentBlock {
   return { type: kind, data, mimeType: mediaType };
 }
 
+const TOOL_MEDIA_PREFIX = "Attached media from tool result:";
+
+export function isToolMedia(m: LanguageModelV3Message): boolean {
+  if (m.role !== "user") return false;
+  const parts = m.content as Part[];
+  if (parts.length <= 1) return false;
+  const first = parts[0]!;
+  if (first.type !== "text" || first.text !== TOOL_MEDIA_PREFIX) return false;
+  return parts.slice(1).every((p) => p.type === "file");
+}
+
 function userBlocks(m: LanguageModelV3Message): AcpContentBlock[] {
   if (m.role !== "user") return [];
   const out: AcpContentBlock[] = [];
   for (const p of m.content as Part[]) {
     if (p.type === "text") out.push({ type: "text", text: p.text });
-    else if (p.type === "file") out.push(fileBlock(p));
+    else if (p.type === "file") {
+      const block = fileBlock(p);
+      const name = typeof p.filename === "string" ? p.filename.trim() : "";
+      if (name !== "" && (block.type === "image" || block.type === "audio")) {
+        out.push({ type: "text", text: `Attached ${block.type}: ${name}` });
+      }
+      out.push(block);
+    }
   }
   return out;
 }
@@ -317,7 +335,11 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
       const body = (m.content as Part[])
         .map((p) => (p.type === "text" ? p.text : p.type === "file" ? fileNote(p) : `[${p.type}]`))
         .join("\n");
-      entries.push({ kind: "user", text: `[user]\n${body}` });
+      if (isToolMedia(m)) {
+        entries.push({ kind: "tool", header: "[tool]", body, rawBytes: byteLen(body) });
+      } else {
+        entries.push({ kind: "user", text: `[user]\n${body}` });
+      }
     } else if (m.role === "assistant") {
       const parts: AssistantPart[] = [];
       for (const p of m.content as Part[]) {
@@ -501,6 +523,30 @@ function historyBlocks(msgs: LanguageModelV3Message[], maxBytes: number = MAX_PR
   return [{ type: "text", text: renderCheckpoint(msgs, maxBytes) }];
 }
 
+function foldToolMedia(outcome: ToolOutcome, media: LanguageModelV3Message): ToolOutcome {
+  const extraText: string[] = [];
+  const extraImages: ToolImage[] = [];
+  for (const p of (media.content as Part[]).slice(1)) {
+    const mediaType = typeof p.mediaType === "string" ? p.mediaType : "";
+    if (p.data instanceof URL) {
+      const label = mediaType.startsWith("image/") ? "image" : mediaType.startsWith("audio/") ? "audio" : "file";
+      extraText.push(`[${label} url: ${p.data.toString()}]`);
+    } else if (mediaType.startsWith("image/")) {
+      extraImages.push({ data: base64Of(p.data), mimeType: mediaType });
+    } else {
+      extraText.push(fileNote(p));
+    }
+  }
+  const text =
+    extraText.length === 0
+      ? outcome.text
+      : outcome.text
+        ? `${outcome.text}\n${extraText.join("\n")}`
+        : extraText.join("\n");
+  const images = extraImages.length > 0 ? [...(outcome.images ?? []), ...extraImages] : outcome.images;
+  return { text, isError: outcome.isError, ...(images?.length ? { images } : {}) };
+}
+
 function toolResultsOf(msgs: LanguageModelV3Message[]) {
   const results: Array<{ toolCallId: string; outcome: ToolOutcome }> = [];
   let aborted = false;
@@ -580,9 +626,18 @@ export function decideSync(
   let toolEnd = 0;
   while (toolEnd < tail.length && tail[toolEnd]!.role === "tool") toolEnd++;
   if (toolEnd > 0) {
-    const rest = tail.slice(toolEnd);
+    const { results, aborted } = toolResultsOf(tail.slice(0, toolEnd));
+    let next = toolEnd;
+    if (results.length > 0 && next < tail.length && isToolMedia(tail[next]!)) {
+      const last = results[results.length - 1]!;
+      results[results.length - 1] = {
+        toolCallId: last.toolCallId,
+        outcome: foldToolMedia(last.outcome, tail[next]!),
+      };
+      next++;
+    }
+    const rest = tail.slice(next);
     if (rest.length === 0) {
-      const { results, aborted } = toolResultsOf(tail);
       return {
         kind: "continue",
         blocks: [],
@@ -591,7 +646,6 @@ export function decideSync(
       };
     }
     if (rest.every((m) => m.role === "user")) {
-      const { results, aborted } = toolResultsOf(tail.slice(0, toolEnd));
       return {
         kind: "continue",
         blocks: rest.flatMap(userBlocks),
