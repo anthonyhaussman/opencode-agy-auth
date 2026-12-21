@@ -10,6 +10,7 @@ import {
   AGY_SPAWN_ARGS,
   BRIDGE_TOKEN_ENV,
   BRIDGE_URL_ENV,
+  HANDOVER_TIMEOUT_MS,
   IDLE_TIMEOUT_MS,
   MODE_CONFIG_ID,
   RPC_CONTROL_TIMEOUT_MS,
@@ -576,5 +577,82 @@ export class AgyProcessPool<T extends PoolEntry> {
 
   async disposeAll(): Promise<void> {
     await Promise.all([...this.slots.keys()].map((key) => this.release(key)));
+  }
+}
+
+export interface PoolAttachment<T extends PoolEntry> {
+  readonly pool: AgyProcessPool<T>;
+  detach(immediate?: boolean): Promise<void>;
+}
+
+/**
+ * Ref-counted owner registry for a shared `AgyProcessPool`. Keeps warm
+ * processes alive for `handoverMs` after the last non-immediate detach so
+ * plugin reloads can adopt them, while `detach(true)` disposes immediately
+ * once no other owner remains attached.
+ */
+export class AgyProcessPoolRegistry<T extends PoolEntry> {
+  readonly pool = new AgyProcessPool<T>();
+  private owners = 0;
+  private handoverTimer?: ReturnType<typeof setTimeout>;
+  private activeDispose?: Promise<void>;
+  private attachEpoch = 0;
+
+  constructor(private readonly handoverMs: number = HANDOVER_TIMEOUT_MS) {}
+
+  attach(): PoolAttachment<T> {
+    this.cancelHandover();
+    this.owners++;
+    this.attachEpoch++;
+    let detachedAtEpoch: number | undefined;
+    let immediatePromise: Promise<void> | undefined;
+
+    return {
+      pool: this.pool,
+      detach: (immediate = false): Promise<void> => {
+        if (detachedAtEpoch === undefined) {
+          detachedAtEpoch = this.attachEpoch;
+          this.owners--;
+        } else if (!immediate) {
+          return Promise.resolve();
+        } else if (immediatePromise) {
+          return immediatePromise;
+        } else if (detachedAtEpoch !== this.attachEpoch) {
+          return Promise.resolve();
+        }
+
+        if (this.owners > 0) return Promise.resolve();
+
+        if (immediate) {
+          this.cancelHandover();
+          immediatePromise = this.disposePool();
+          return immediatePromise;
+        }
+
+        this.armHandover();
+        return Promise.resolve();
+      },
+    };
+  }
+
+  private disposePool(): Promise<void> {
+    this.activeDispose ??= this.pool.disposeAll().finally(() => {
+      this.activeDispose = undefined;
+    });
+    return this.activeDispose;
+  }
+
+  private armHandover(): void {
+    this.handoverTimer = setTimeout(() => {
+      this.handoverTimer = undefined;
+      void this.disposePool().catch(() => {});
+    }, this.handoverMs);
+    this.handoverTimer.unref?.();
+  }
+
+  private cancelHandover(): void {
+    if (!this.handoverTimer) return;
+    clearTimeout(this.handoverTimer);
+    this.handoverTimer = undefined;
   }
 }

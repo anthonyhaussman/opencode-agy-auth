@@ -8,12 +8,14 @@ import {
   ALLOWED_BUILTINS,
   BRIDGE_SERVER_KEY,
   BRIDGE_SERVER_NAME,
+  HANDOVER_TIMEOUT_MS,
   MCP_HARD_TIMEOUT_MS,
   MCP_SOFT_TIMEOUT_MS,
   AGY_TOOL_TIMEOUT_ENV,
   MAX_SOFT_TIMEOUT_MS,
   MIN_TOOL_TIMEOUT_MS,
   SIDE_POOL_KEY,
+  STARTUP_TIMEOUT_MS,
   agyAcpDataDir,
   agyMcpSchemaDir,
 } from "../../src/acp/constants";
@@ -30,6 +32,11 @@ describe("acp constants", () => {
     expect(AGY_SIDE_AGENT_NAME).toBe("opencode-side");
     expect([...AGY_SIDE_SPAWN_ARGS]).toEqual(["acp", "--agent", AGY_SIDE_AGENT_NAME]);
     expect(SIDE_POOL_KEY).toBe("\0side");
+  });
+
+  it("uses a 60s startup timeout and 10s reload handover timeout", () => {
+    expect(STARTUP_TIMEOUT_MS).toBe(60_000);
+    expect(HANDOVER_TIMEOUT_MS).toBe(10_000);
   });
 
   it("soft timeout is below hard timeout", () => {

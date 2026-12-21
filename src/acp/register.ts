@@ -16,7 +16,7 @@ import { flagContextToolErrors } from "./context-hook";
 import { resolveSoftTimeoutMs } from "./tool-timeout";
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
-import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
+import { AgyProcessPool, AgyProcessPoolRegistry, applyAgyAuthEnv, type AcpModelInfo } from "./process";
 import {
   publishStatus,
   registerIntegration,
@@ -42,6 +42,8 @@ export type AgyAcpRegisterOverrides = Partial<AgyAcpDeps> & {
   installerOptions?: Omit<Parameters<typeof createAgyPluginInstaller>[0], "agyPath" | "notify">;
   /** Toast channel; defaults to `ctx.client` when the host provides one. */
   client?: PluginClient;
+  /** Shared process pool registry for reload handover; ignored when `pool` is passed directly. */
+  poolRegistry?: AgyProcessPoolRegistry<LiveSession>;
 };
 
 export interface AgyAcpRegistration {
@@ -121,6 +123,8 @@ export async function registerAgyAcpProvider(
     modelsStartupWaitMs = MODELS_STARTUP_WAIT_MS,
     installerOptions,
     client = (ctx as { client?: PluginClient }).client,
+    pool: poolOverride,
+    poolRegistry,
     ...depOverrides
   } = overrides;
   const log = depOverrides.log ?? defaultLog;
@@ -278,8 +282,10 @@ export async function registerAgyAcpProvider(
     }
   };
 
+  const poolAttachment = poolOverride || ctx.location?.workspaceID ? undefined : poolRegistry?.attach();
+
   const deps: AgyAcpDeps = {
-    pool: depOverrides.pool ?? new AgyProcessPool<LiveSession>(),
+    pool: poolOverride ?? poolAttachment?.pool ?? new AgyProcessPool<LiveSession>(),
     store: depOverrides.store ?? (ctx.storage ? new StorageSessionStore(ctx.storage) : new SessionStore()),
     agyPath: "agy",
     cwd: depOverrides.cwd ?? ctx.location?.directory ?? ctx.location?.root ?? process.cwd(),
@@ -350,7 +356,7 @@ export async function registerAgyAcpProvider(
   };
 
   let disposePromise: Promise<void> | undefined;
-  const doDispose = async (): Promise<void> => {
+  const doDispose = async (immediate: boolean): Promise<void> => {
     for (const reg of registrations.splice(0)) {
       try {
         await reg.dispose();
@@ -359,13 +365,20 @@ export async function registerAgyAcpProvider(
       }
     }
     try {
-      await deps.pool.disposeAll();
+      if (poolAttachment) await poolAttachment.detach(immediate);
+      else await deps.pool.disposeAll();
     } catch (error) {
       log("warn", `agy-acp: pool dispose failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     sessionCwds.clear();
     sessionForks.clear();
     cwdEpoch++;
+  };
+
+  const disposeWith = (immediate: boolean): Promise<void> => {
+    disposed = true;
+    disposeAc.abort();
+    return (disposePromise ??= doDispose(immediate));
   };
 
   const markOrphanInterrupted = async (sessionID: string, live: LiveSession): Promise<void> => {
@@ -427,11 +440,7 @@ export async function registerAgyAcpProvider(
     ready: Promise.resolve(),
     modelsReady: Promise.resolve(),
     status: () => status,
-    dispose: () => {
-      disposed = true;
-      disposeAc.abort();
-      return (disposePromise ??= doDispose());
-    },
+    dispose: () => disposeWith(false),
   };
 
   // agy runs on this machine; a remote workspace cannot use it.
@@ -632,11 +641,9 @@ export async function registerAgyAcpProvider(
                   void discover();
                 }
               } else if (ev?.type === "location.shutdown" && isOwnLocation(ev.location, ctx.location)) {
-                void handle
-                  .dispose()
-                  .catch((error) =>
-                    log("warn", `agy-acp: shutdown dispose failed: ${error instanceof Error ? error.message : String(error)}`),
-                  );
+                void disposeWith(true).catch((error) =>
+                  log("warn", `agy-acp: shutdown dispose failed: ${error instanceof Error ? error.message : String(error)}`),
+                );
                 break;
               }
             } catch (error) {
