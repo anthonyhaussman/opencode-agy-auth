@@ -5,7 +5,7 @@ import { Ajv, type ValidateFunction } from "ajv";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { STILL_RUNNING_TEXT } from "./constants";
+import { STILL_RUNNING_TEXT, TOOL_REMOVED_TEXT } from "./constants";
 import { toolSignature } from "./tool-signature";
 
 export type JSONSchema7 = Record<string, unknown>;
@@ -223,16 +223,29 @@ export class McpBridge {
   private clientSeen = false;
   private waiters: Array<(connected: boolean) => void> = [];
   private closed = false;
+  private activeTools: ReadonlySet<string>;
   private current: { mcp: Server; transport: StreamableHTTPServerTransport };
   private http!: HttpServer;
   url = "";
 
   private constructor(
     readonly token: string,
-    private readonly makePair: (onList: () => void) => { mcp: Server; transport: StreamableHTTPServerTransport },
+    activeTools: ReadonlySet<string>,
+    private readonly makePair: (
+      onList: () => void,
+      isActive: (name: string) => boolean,
+    ) => { mcp: Server; transport: StreamableHTTPServerTransport },
     private readonly log: ((msg: string) => void) | undefined,
   ) {
-    this.current = makePair(() => this.markClient());
+    this.activeTools = activeTools;
+    this.current = makePair(
+      () => this.markClient(),
+      (name) => this.activeTools.has(name),
+    );
+  }
+
+  setActiveTools(names: ReadonlySet<string>): void {
+    this.activeTools = new Set(names);
   }
 
   static async start(opts: {
@@ -256,7 +269,7 @@ export class McpBridge {
       }
     }
 
-    const makePair = (onList: () => void) => {
+    const makePair = (onList: () => void, isActive: (name: string) => boolean) => {
       const mcp = new Server({ name: "opencode-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomBytes(16).toString("hex"),
@@ -276,6 +289,10 @@ export class McpBridge {
         const name = request.params.name;
         if (!tools.some((t) => t.name === name)) return errorResult(`Unknown OpenCode tool: ${name}`);
         const input = stripToolSummary(request.params.arguments ?? {});
+        if (!isActive(name)) {
+          pending.abandon(name, input);
+          return errorResult(TOOL_REMOVED_TEXT);
+        }
         const validate = validators.get(name);
         if (validate && !validate(input)) {
           const detail = ajv.errorsText(validate.errors);
@@ -298,7 +315,7 @@ export class McpBridge {
     };
 
     const token = randomBytes(32).toString("hex");
-    const bridge = new McpBridge(token, makePair, log);
+    const bridge = new McpBridge(token, new Set(tools.map((t) => t.name)), makePair, log);
     await bridge.current.mcp.connect(bridge.current.transport);
     bridge.http = createServer((req, res) => {
       void bridge.handle(req, res);
@@ -334,7 +351,10 @@ export class McpBridge {
         const messages = Array.isArray(parsed) ? parsed : [parsed];
         if (messages.some((m) => isInitializeRequest(m)) && this.current.transport.sessionId !== undefined) {
           const old = this.current;
-          this.current = this.makePair(() => this.markClient());
+          this.current = this.makePair(
+            () => this.markClient(),
+            (name) => this.activeTools.has(name),
+          );
           await this.current.mcp.connect(this.current.transport);
           this.log?.("MCP client re-initialized; replaced transport");
           void old.mcp.close().catch(() => {});

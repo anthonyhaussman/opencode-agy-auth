@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CANCELLED_TEXT, MCP_SOFT_TIMEOUT_MS, STILL_RUNNING_TEXT } from "../../src/acp/constants";
+import { CANCELLED_TEXT, MCP_SOFT_TIMEOUT_MS, STILL_RUNNING_TEXT, TOOL_REMOVED_TEXT } from "../../src/acp/constants";
 import { McpBridge, PendingTools, type BridgeToolDef } from "../../src/acp/mcp-bridge";
 
 const TOOLS: BridgeToolDef[] = [
@@ -260,6 +260,45 @@ describe("McpBridge", () => {
     const r = await p;
     expect(r.isError).toBe(true);
     expect(text(r)).toBe(CANCELLED_TEXT);
+  });
+
+  it("returns TOOL_REMOVED_TEXT error without parking when active tool was removed", async () => {
+    const { pending, bridge, client } = await setup(null);
+    bridge.setActiveTools(new Set(["read"]));
+    pending.expect({ callId: "t1", toolName: "ping", input: {} });
+
+    const removed = await Promise.race([
+      client.callTool({ name: "ping", arguments: {} }),
+      sleep(500).then(() => "parked"),
+    ]);
+    expect(removed).not.toBe("parked");
+    expect((removed as any).isError).toBe(true);
+    expect(text(removed)).toBe(TOOL_REMOVED_TEXT);
+
+    // Abandoned entry routes any subsequent OpenCode result as a late result and clears pending.
+    expect(pending.resolve("t1", { text: "late", isError: false })).toBe(true);
+    expect(pending.takeLateResults()).toEqual([{ callId: "t1", outcome: { text: "late", isError: false } }]);
+    expect(pending.size).toBe(0);
+
+    // Still-active tool continues to work normally.
+    pending.expect({ callId: "t2", toolName: "read", input: { path: "a" } });
+    pending.resolve("t2", { text: "ok", isError: false });
+    const active = await client.callTool({ name: "read", arguments: { path: "a" } });
+    expect(active.isError).toBeFalsy();
+    expect(text(active)).toBe("ok");
+
+    // Never-registered tool still reports Unknown OpenCode tool.
+    const unknown = await client.callTool({ name: "nope", arguments: {} });
+    expect(unknown.isError).toBe(true);
+    expect(text(unknown)).toContain("Unknown OpenCode tool: nope");
+
+    // Re-enabling a previously removed tool restores it.
+    bridge.setActiveTools(new Set(["read", "ping"]));
+    pending.expect({ callId: "t3", toolName: "ping", input: {} });
+    pending.resolve("t3", { text: "pong", isError: false });
+    const restored = await client.callTool({ name: "ping", arguments: {} });
+    expect(restored.isError).toBeFalsy();
+    expect(text(restored)).toBe("pong");
   });
 
   it("rejects_missing_token", async () => {

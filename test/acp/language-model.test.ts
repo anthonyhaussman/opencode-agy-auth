@@ -16,6 +16,7 @@ import {
   MAX_PROMPT_BYTES,
   SIDE_POOL_KEY,
   STILL_RUNNING_TEXT,
+  TOOL_REMOVED_TEXT,
 } from "../../src/acp/constants";
 import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
 import {
@@ -2660,6 +2661,426 @@ describe("AgyAcpLanguageModel", () => {
     expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts[1]![1]).toBe("more");
     expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+  });
+
+  it("finishes parked tool turn before respawning when system prompt or tools change mid-turn", async () => {
+    const WRITE_TOOL: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "write",
+      description: "Write a file",
+      inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    };
+
+    // Subcase 1: system prompt changes mid-parked-turn.
+    const claims = trackClaims();
+    const h1 = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            notifyAfter: [chunk("done-1")],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("done-2", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+
+    const p1 = await run(h1, opts([system("sys-v1"), user("read a")], { tools: [READ_TOOL] }));
+    expect(finishOf(p1).finishReason.unified).toBe("tool-calls");
+    const live1 = h1.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live1.pending) >= 1);
+    const disposeSpy1 = vi.spyOn(live1, "dispose");
+
+    const p2 = await run(
+      h1,
+      opts([system("sys-v2"), user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
+        tools: [READ_TOOL],
+      }),
+    );
+    expect(disposeSpy1).not.toHaveBeenCalled();
+    expect(h1.starts()).toHaveLength(1);
+    expect(bridgeTexts(h1)).toEqual(["file A"]);
+    expect(finishOf(p2).finishReason.unified).toBe("stop");
+    expect(p2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-1"]);
+
+    // Next turn after settle spawns a fresh process with the updated fingerprint.
+    const p3 = await run(
+      h1,
+      opts(
+        [
+          system("sys-v2"),
+          user("read a"),
+          assistantCall("t1", { path: "a" }),
+          toolResult("t1", "file A"),
+          { role: "assistant", content: [{ type: "text", text: "done-1" }] },
+          user("next"),
+        ],
+        { tools: [READ_TOOL] },
+      ),
+    );
+    expect(disposeSpy1).toHaveBeenCalledTimes(1);
+    expect(h1.starts()).toHaveLength(2);
+    expect(h1.recv("session/new")[1].message.params._meta.antigravity.systemPrompt.append).toContain("sys-v2");
+    expect(p3.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-2"]);
+    expect((await h1.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+
+    // Subcase 2: offered tool removed mid-parked-turn; agy invoking the removed tool gets TOOL_REMOVED_TEXT immediately,
+    // and the next turn after settle spawns a fresh process with updated tools.
+    const h2 = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            rounds: [
+              { callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" } },
+              { callMcp: { tool: "write", args: { path: "b" }, toolCallId: "t2" }, notifyAfter: [chunk("fallback")] },
+            ],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("after-respawn", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+
+    const t1Step = await run(h2, opts([user("edit b")], { tools: [READ_TOOL, WRITE_TOOL] }));
+    expect(finishOf(t1Step).finishReason.unified).toBe("tool-calls");
+    const live2 = h2.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live2.pending) >= 1);
+    const disposeSpy2 = vi.spyOn(live2, "dispose");
+
+    // Remove WRITE_TOOL while t1 is parked; agy receives t1 result, then attempts write and gets TOOL_REMOVED_TEXT without parking.
+    await run(
+      h2,
+      opts([user("edit b"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
+        tools: [READ_TOOL],
+      }),
+    );
+    await live2.turn?.done;
+    expect(disposeSpy2).not.toHaveBeenCalled();
+    expect(h2.starts()).toHaveLength(1);
+    expect(bridgeTexts(h2)).toEqual(["file A", TOOL_REMOVED_TEXT]);
+
+    // Subcase 3: tools change mid-parked-turn, turn settles cleanly, and next turn spawns fresh process with new tools.
+    const h3 = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            notifyAfter: [chunk("finished")],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("fresh", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+    const s1 = await run(h3, opts([user("read a")], { tools: [READ_TOOL, WRITE_TOOL] }));
+    expect(finishOf(s1).finishReason.unified).toBe("tool-calls");
+    const live3 = h3.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live3.pending) >= 1);
+    const disposeSpy3 = vi.spyOn(live3, "dispose");
+
+    const s2 = await run(
+      h3,
+      opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(disposeSpy3).not.toHaveBeenCalled();
+    expect(h3.starts()).toHaveLength(1);
+    expect(finishOf(s2).finishReason.unified).toBe("stop");
+    expect(s2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["finished"]);
+
+    const s3 = await run(
+      h3,
+      opts(
+        [
+          user("read a"),
+          assistantCall("t1", { path: "a" }),
+          toolResult("t1", "file A"),
+          { role: "assistant", content: [{ type: "text", text: "finished" }] },
+          user("next"),
+        ],
+        { tools: [READ_TOOL] },
+      ),
+    );
+    expect(disposeSpy3).toHaveBeenCalledTimes(1);
+    expect(h3.starts()).toHaveLength(2);
+    expect(h3.recv("session/new")[1].message.params._meta.antigravity.systemPrompt.append).not.toContain("Write a file");
+    expect(s3.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["fresh"]);
+  });
+
+  it("stops parked turn immediately when step offers zero tools even if parked", async () => {
+    const claims = trackClaims();
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            notifyAfter: [chunk("should-not-run")],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("no-tools-reply", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+
+    const first = await run(h, opts([user("read a")], { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live1 = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live1.pending) >= 1);
+    const disposeSpy = vi.spyOn(live1, "dispose");
+
+    const second = await run(
+      h,
+      opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [] }),
+    );
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(h.starts()).toHaveLength(2);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["no-tools-reply"]);
+    expect(promptTexts(h)[1]![0]).toContain("file A");
+  });
+
+  it("does not defer restart when auth or cwd changes mid-turn", async () => {
+    const claims = trackClaims();
+
+    // Subcase 1: auth identity changes mid-turn.
+    let currentAuth = { method: "gemini-api-key" as const, apiKey: "k1", identity: "id-1" };
+    const hAuth = harness(
+      {
+        runs: [
+          [
+            INIT,
+            AUTH,
+            NEW,
+            {
+              expect: "session/prompt",
+              callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+              notifyAfter: [chunk("old-auth")],
+              reply: END,
+            },
+          ],
+          [
+            INIT,
+            AUTH,
+            { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+            { expect: "session/prompt", notify: [chunk("new-auth", "agent_message_chunk", "s2")], reply: END },
+          ],
+        ],
+      },
+      { deps: { auth: async () => currentAuth } },
+    );
+
+    const a1 = await run(hAuth, opts([user("read a")], { tools: [READ_TOOL] }));
+    expect(finishOf(a1).finishReason.unified).toBe("tool-calls");
+    const liveAuth = hAuth.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(liveAuth.pending) >= 1);
+    const disposeAuth = vi.spyOn(liveAuth, "dispose");
+
+    currentAuth = { method: "gemini-api-key" as const, apiKey: "k2", identity: "id-2" };
+    const a2 = await run(
+      hAuth,
+      opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(disposeAuth).toHaveBeenCalledTimes(1);
+    expect(hAuth.starts()).toHaveLength(2);
+    expect(a2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["new-auth"]);
+
+    // Subcase 2: cwd changes mid-turn.
+    const dir1 = mkdtempSync(path.join(os.tmpdir(), "agy-cwd-1-"));
+    const dir2 = mkdtempSync(path.join(os.tmpdir(), "agy-cwd-2-"));
+    let currentCwd = dir1;
+    const hCwd = harness(
+      {
+        runs: [
+          [
+            INIT,
+            AUTH,
+            NEW,
+            {
+              expect: "session/prompt",
+              callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+              notifyAfter: [chunk("old-cwd")],
+              reply: END,
+            },
+          ],
+          [
+            INIT,
+            AUTH,
+            { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+            { expect: "session/prompt", notify: [chunk("new-cwd", "agent_message_chunk", "s2")], reply: END },
+          ],
+        ],
+      },
+      { deps: { resolveCwd: () => currentCwd } },
+    );
+
+    const c1 = await run(hCwd, opts([user("read a")], { tools: [READ_TOOL] }));
+    expect(finishOf(c1).finishReason.unified).toBe("tool-calls");
+    const liveCwd = hCwd.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(liveCwd.pending) >= 1);
+    const disposeCwd = vi.spyOn(liveCwd, "dispose");
+
+    currentCwd = dir2;
+    const c2 = await run(
+      hCwd,
+      opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(disposeCwd).toHaveBeenCalledTimes(1);
+    expect(hCwd.starts()).toHaveLength(2);
+    expect(hCwd.starts()[1].cwd).toBe(realpathSync(dir2));
+    expect(c2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["new-cwd"]);
+  });
+
+  it("does not defer restart when toolAborted is true alongside a fingerprint change", async () => {
+    const claims = trackClaims();
+    const h = harness({
+      runs: [
+        [
+          INIT,
+          AUTH,
+          NEW,
+          {
+            expect: "session/prompt",
+            callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+            notifyAfter: [chunk("should-not-run")],
+            reply: END,
+          },
+        ],
+        [
+          INIT,
+          AUTH,
+          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+          { expect: "session/prompt", notify: [chunk("after-abort-respawn", "agent_message_chunk", "s2")], reply: END },
+        ],
+      ],
+    });
+
+    const first = await run(h, opts([system("sys-v1"), user("read a")], { tools: [READ_TOOL] }));
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const live1 = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live1.pending) >= 1);
+    const disposeSpy = vi.spyOn(live1, "dispose");
+
+    const abortedResult: LanguageModelV3Message = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "t1",
+          toolName: "read",
+          output: { type: "text", value: "Tool execution aborted" },
+          providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
+        } as any,
+      ],
+    };
+    const second = await run(
+      h,
+      opts([system("sys-v2"), user("read a"), assistantCall("t1", { path: "a" }), abortedResult], {
+        tools: [READ_TOOL],
+      }),
+    );
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(h.starts()).toHaveLength(2);
+    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["after-abort-respawn"]);
+  });
+
+  it("restores activeTools when fingerprint reverts to the pooled process after a deferred turn", async () => {
+    const WRITE_TOOL: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "write",
+      description: "Write a file",
+      inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    };
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("done-1")],
+        reply: END,
+      },
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "write", args: { path: "b" }, toolCallId: "t2" },
+        notifyAfter: [chunk("done-2")],
+        reply: END,
+      },
+    ]);
+
+    // Turn 1: [READ_TOOL, WRITE_TOOL] -> t1 parks.
+    const step1 = await run(h, opts([user("read a")], { tools: [READ_TOOL, WRITE_TOOL] }));
+    expect(finishOf(step1).finishReason.unified).toBe("tool-calls");
+    const live1 = h.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live1.pending) >= 1);
+
+    // Turn 1 step 2: WRITE_TOOL temporarily removed -> deferred turn narrows activeTools to {"read"} and settles.
+    const step2 = await run(
+      h,
+      opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
+    );
+    expect(finishOf(step2).finishReason.unified).toBe("stop");
+    expect(h.starts()).toHaveLength(1);
+
+    // Turn 2: [READ_TOOL, WRITE_TOOL] restored (same fingerprint as pooled live1) -> WRITE_TOOL must work again.
+    const baseHistory: LanguageModelV3Message[] = [
+      user("read a"),
+      assistantCall("t1", { path: "a" }),
+      toolResult("t1", "file A"),
+      { role: "assistant", content: [{ type: "text", text: "done-1" }] },
+      user("now write b"),
+    ];
+    const step3 = await run(h, opts(baseHistory, { tools: [READ_TOOL, WRITE_TOOL] }));
+    expect(finishOf(step3).finishReason.unified).toBe("tool-calls");
+    await waitFor(() => claims(live1.pending) >= 2);
+
+    const step4 = await run(
+      h,
+      opts([...baseHistory, assistantCall("t2", { path: "b" }, "write"), toolResult("t2", "wrote B", "write")], {
+        tools: [READ_TOOL, WRITE_TOOL],
+      }),
+    );
+    expect(h.starts()).toHaveLength(1);
+    expect(bridgeTexts(h)).toEqual(["file A", "wrote B"]);
+    expect(finishOf(step4).finishReason.unified).toBe("stop");
+    expect(step4.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-2"]);
   });
 
   it("opens a new agy session in the same process when history is edited", async () => {
