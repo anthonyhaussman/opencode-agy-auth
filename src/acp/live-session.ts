@@ -25,7 +25,7 @@ import {
   type PoolEntry,
   type PromptResult,
 } from "./process";
-import type { SessionRecord, SessionStore } from "./session-sync";
+import type { SessionRecord, SessionStoreLike } from "./session-sync";
 import { StreamMapper, classifyToolCall, mapUsage } from "./stream-map";
 
 /** One resolved credential for a call. `identity` is non-secret (never the raw key). */
@@ -37,7 +37,7 @@ export interface AgyAuth {
 
 export interface AgyAcpDeps {
   pool: AgyProcessPool<LiveSession>;
-  store: SessionStore;
+  store: SessionStoreLike;
   agyPath: string;
   cwd: string;
   /** Resolves the working directory for a specific OpenCode session; falls back to `cwd`. */

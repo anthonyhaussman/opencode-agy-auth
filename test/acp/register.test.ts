@@ -16,6 +16,8 @@ import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
+import { StorageSessionStore } from "../../src/acp/storage";
+import type { OpenCodeV2StorageDomain } from "../../src/acp/types";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const fakeAgent = path.resolve(here, "../fixtures/fake-acp-agent.mjs");
@@ -76,7 +78,9 @@ afterEach(async () => {
 // Default shape: catalog.transform + catalog.reload.
 // `hooks: true` matches split provider/model transform + reload (no catalog key);
 // `providerModels: true` adds `editor.models.update` on `provider.transform` (OpenCode >= 2.4.0).
-function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: boolean; providerModels?: boolean } = {}) {
+function fakeCtx(
+  o: { workspaceID?: string; noConnection?: boolean; hooks?: boolean; providerModels?: boolean; storage?: OpenCodeV2StorageDomain } = {},
+) {
   const transforms: { provider: any[]; model: any[]; catalog: any[]; integration: any[] } = {
     provider: [],
     model: [],
@@ -163,6 +167,7 @@ function fakeCtx(o: { workspaceID?: string; noConnection?: boolean; hooks?: bool
     },
     client: { tui: { showToast: async (t: any) => rec.toasts.push(t) } },
     location: { directory: dir, ...(o.workspaceID ? { workspaceID: o.workspaceID } : {}) },
+    ...(o.storage ? { storage: o.storage } : {}),
   };
   return { ctx, rec };
 }
@@ -539,7 +544,9 @@ describe("registerAgyAcpProvider: catalog", () => {
     reg.deps.onModels!([MODELS[0]!]);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
     await rec.apply();
-    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`]);
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`, `${AGY_ACP_PROVIDER_ID}/m-low`]);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`)?.status).toBe("active");
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`)?.status).toBe("deprecated");
     expect(rec.reload).toHaveBeenCalledTimes(2);
   });
 
@@ -2488,5 +2495,260 @@ describe("registerAgyAcpProvider: idle subagents and orphaned turns", () => {
     const reg = await register(ctx, { log });
     expect(reg.status().status).toBe("ready");
     expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("experimental.idle hook unavailable: unknown hook"));
+  });
+});
+
+describe("registerAgyAcpProvider: ctx.storage persistence & catalog cache", () => {
+  function memoryStorage(initial: Record<string, string> = {}) {
+    const map = new Map<string, string>(Object.entries(initial));
+    const storage: OpenCodeV2StorageDomain = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value);
+      },
+      remove: async (key) => {
+        map.delete(key);
+      },
+      scan: async (prefix = "") => {
+        const out: Record<string, string> = {};
+        for (const [k, v] of map.entries()) {
+          if (k.startsWith(prefix)) out[k] = v;
+        }
+        return out;
+      },
+    };
+    return { storage, map };
+  }
+
+  it("uses ctx.storage for sessions and hydrates cached catalog without waiting on agy models during setup", async () => {
+    const cached = [
+      { modelId: "m-cached", name: "Cached Model", contextLimit: 500_000 },
+      { modelId: "m-old", name: "Old Model", hidden: true },
+    ];
+    const { storage, map } = memoryStorage({ "catalog/none": JSON.stringify(cached) });
+    const { ctx, rec } = fakeCtx({ storage });
+    const log = vi.fn();
+
+    let finishModels!: (v: { models: Array<{ modelId: string; name?: string }>; recognized: boolean }) => void;
+    const listModels = vi.fn(
+      () => new Promise<{ models: Array<{ modelId: string; name?: string }>; recognized: boolean }>((r) => (finishModels = r)),
+    );
+
+    const started = Date.now();
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe: async () => ready(),
+      installer: async () => {},
+      pool: new AgyProcessPool(),
+      log,
+      listModels,
+      modelsStartupWaitMs: 5000,
+    });
+    regs.push(reg);
+
+    // Setup returns immediately from cache without waiting for listModels.
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(log).not.toHaveBeenCalledWith("warn", expect.stringContaining("agy models still running"));
+    expect(reg.deps.store).toBeInstanceOf(StorageSessionStore);
+
+    // Session store writes and reads via ctx.storage under sessions/<id>.
+    const recItem = {
+      agySessionId: "agy-s1",
+      fingerprint: "fp",
+      messageHashes: ["h1"],
+      interrupted: false,
+      updatedAt: Date.now(),
+    };
+    await reg.deps.store.set("ses-storage", recItem);
+    expect(map.has("sessions/ses-storage")).toBe(true);
+    await expect(reg.deps.store.get("ses-storage")).resolves.toEqual(recItem);
+
+    // Cached catalog is already available before listModels resolves.
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-cached`)?.limit.context).toBe(500_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-cached`)?.status).toBe("active");
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-old`)?.status).toBe("deprecated");
+    expect(rec.reload).not.toHaveBeenCalled();
+
+    // Background discover() completes and updates cache & catalog.
+    finishModels({
+      models: [
+        { modelId: "m-cached", name: "Cached Model" },
+        { modelId: "m-new", name: "New Model" },
+      ],
+      recognized: true,
+    });
+    await reg.modelsReady;
+    expect(rec.reload).toHaveBeenCalledTimes(1);
+    const persisted = JSON.parse(map.get("catalog/none") ?? "[]");
+    expect(persisted).toEqual([
+      { modelId: "m-cached", name: "Cached Model", contextLimit: 500_000 },
+      { modelId: "m-new", name: "New Model" },
+      { modelId: "m-old", name: "Old Model", hidden: true },
+    ]);
+
+    // Learned contextLimit is also persisted to ctx.storage.
+    reg.deps.onContextLimit!("m-new", 750_000);
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
+    const afterLimit = JSON.parse(map.get("catalog/none") ?? "[]");
+    expect(afterLimit.find((m: any) => m.modelId === "m-new")?.contextLimit).toBe(750_000);
+  });
+
+  it("falls back to file SessionStore and bounded startup wait when ctx.storage is absent or cache is empty", async () => {
+    // Case 1: ctx.storage absent -> file SessionStore and bounded wait.
+    const { ctx: noStorageCtx } = fakeCtx();
+    const log1 = vi.fn();
+    let finish1!: (v: { models: any[]; recognized: boolean }) => void;
+    const reg1 = await registerAgyAcpProvider(noStorageCtx, {
+      probe: async () => ready(),
+      installer: async () => {},
+      pool: new AgyProcessPool(),
+      log: log1,
+      listModels: () => new Promise((r) => (finish1 = r)),
+      modelsStartupWaitMs: 25,
+    });
+    regs.push(reg1);
+    expect(reg1.deps.store).toBeInstanceOf(SessionStore);
+    expect(log1).toHaveBeenCalledWith("warn", expect.stringContaining("agy models still running"));
+    finish1({ models: [], recognized: true });
+    await reg1.modelsReady;
+
+    // Case 2: ctx.storage present but cache empty -> StorageSessionStore and bounded wait.
+    const { storage } = memoryStorage();
+    const { ctx: emptyCacheCtx } = fakeCtx({ storage });
+    const log2 = vi.fn();
+    let finish2!: (v: { models: any[]; recognized: boolean }) => void;
+    const reg2 = await registerAgyAcpProvider(emptyCacheCtx, {
+      probe: async () => ready(),
+      installer: async () => {},
+      pool: new AgyProcessPool(),
+      log: log2,
+      listModels: () => new Promise((r) => (finish2 = r)),
+      modelsStartupWaitMs: 25,
+    });
+    regs.push(reg2);
+    expect(reg2.deps.store).toBeInstanceOf(StorageSessionStore);
+    expect(log2).toHaveBeenCalledWith("warn", expect.stringContaining("agy models still running"));
+    finish2({ models: [], recognized: true });
+    await reg2.modelsReady;
+  });
+
+  it("resets deprecated models when switching auth identity so Account A models do not bleed into Account B", async () => {
+    const { storage, map } = memoryStorage();
+    const { ctx, rec } = fakeCtx({ storage });
+    const listModels = vi
+      .fn()
+      .mockResolvedValueOnce({
+        models: [
+          { modelId: "m-a1", name: "Account A One" },
+          { modelId: "m-a2", name: "Account A Two" },
+        ],
+        recognized: true,
+      })
+      .mockResolvedValueOnce({
+        models: [{ modelId: "m-b1", name: "Account B One" }],
+        recognized: true,
+      })
+      .mockResolvedValueOnce({
+        models: [{ modelId: "m-a1", name: "Account A One" }],
+        recognized: true,
+      })
+      .mockResolvedValueOnce({
+        models: [{ modelId: "m-b1", name: "Account B One" }],
+        recognized: true,
+      });
+
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe: async () => ready(),
+      installer: async () => {},
+      pool: new AgyProcessPool(),
+      log: vi.fn(),
+      listModels,
+      modelsStartupWaitMs: 5000,
+    });
+    regs.push(reg);
+    await reg.modelsReady;
+
+    // Learn a context limit for Account A's m-a1.
+    reg.deps.onContextLimit!("m-a1", 500_000);
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
+
+    // Switch to Account B.
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "secret-key-b" };
+    const authB = await reg.deps.auth();
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(3));
+
+    rec.models.clear();
+    await rec.apply();
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-b1`]);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-b1`)?.status).toBe("active");
+    expect(JSON.parse(map.get(`catalog/${authB.identity}`) ?? "[]")).toEqual([
+      { modelId: "m-b1", name: "Account B One" },
+    ]);
+
+    // Switch back to Account A: m-a1 retains learned limit, m-a2 becomes deprecated, m-b1 does NOT bleed in.
+    active = undefined;
+    credential = undefined;
+    await reg.deps.auth();
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(4));
+
+    rec.models.clear();
+    await rec.apply();
+    expect([...rec.models.keys()].sort()).toEqual([
+      `${AGY_ACP_PROVIDER_ID}/m-a1`,
+      `${AGY_ACP_PROVIDER_ID}/m-a2`,
+    ]);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-a1`)?.status).toBe("active");
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-a1`)?.limit.context).toBe(500_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-a2`)?.status).toBe("deprecated");
+
+    // Switch back to Account B where listModels matches Account B's cache verbatim:
+    // catalog STILL reloads so OpenCode replaces Account A's displayed models with Account B's!
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "secret-key-b" };
+    await reg.deps.auth();
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(5));
+    rec.models.clear();
+    await rec.apply();
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-b1`]);
+  });
+
+  it("degrades gracefully when ctx.storage throws during setup and turns", async () => {
+    const brokenStorage: OpenCodeV2StorageDomain = {
+      get: async () => {
+        throw new Error("storage down");
+      },
+      set: async () => {
+        throw new Error("storage down");
+      },
+      remove: async () => {
+        throw new Error("storage down");
+      },
+    };
+    const { ctx, rec } = fakeCtx({ storage: brokenStorage });
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe: async () => ready(),
+      installer: async () => {},
+      pool: new AgyProcessPool(),
+      log: vi.fn(),
+      listModels: async () => ({ models: [{ modelId: "m-live", name: "Live" }], recognized: true }),
+      modelsStartupWaitMs: 5000,
+    });
+    regs.push(reg);
+    await reg.modelsReady;
+
+    await rec.apply();
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-live`]);
+    await expect(reg.deps.store.get("ses-1")).resolves.toBeUndefined();
+    await expect(
+      reg.deps.store.set("ses-1", {
+        agySessionId: "a1",
+        fingerprint: "fp",
+        messageHashes: [],
+        interrupted: false,
+        updatedAt: Date.now(),
+      }),
+    ).resolves.toBeUndefined();
+    await expect(reg.deps.store.delete("ses-1")).resolves.toBeUndefined();
   });
 });
