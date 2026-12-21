@@ -3148,6 +3148,85 @@ describe("AgyAcpLanguageModel", () => {
     expect(step4.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-2"]);
   });
 
+  it("sets live.busy while driving both normal and deferred parked-turn paths and guards abort before mutating parked", async () => {
+    const claims = trackClaims();
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("done-1")],
+        reply: END,
+      },
+    ]);
+
+    // Step 1: stream until tool-calls pause; observe busy === true while streaming, false once parked.
+    const { stream } = await h.model.doStream(opts([system("SYS-1"), user("read a")], { tools: [READ_TOOL] }));
+    const reader = stream.getReader();
+    const step1: LanguageModelV3StreamPart[] = [];
+    let sawBusyDuringStream = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      step1.push(value);
+      if (value.type === "tool-call") {
+        sawBusyDuringStream = h.deps.pool.get("ses-1")?.busy === true;
+      }
+    }
+    expect(sawBusyDuringStream).toBe(true);
+    expect(finishOf(step1).finishReason.unified).toBe("tool-calls");
+    const live = h.deps.pool.get("ses-1")!;
+    expect(live.busy).toBe(false);
+    await waitFor(() => claims(live.pending) >= 1);
+
+    // Step 2: abort while auth() is in flight before reaching the deferred parked-turn path -> must NOT mutate parked.
+    const ac = new AbortController();
+    const origAuth = h.deps.auth;
+    const setActiveSpy = vi.spyOn(live.bridge!, "setActiveTools");
+    h.deps.auth = async () => {
+      const a = await origAuth();
+      ac.abort(new Error("aborted before parked"));
+      return a;
+    };
+    const abortedParts = await run(
+      h,
+      opts([system("SYS-2"), user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
+        tools: [READ_TOOL],
+        abortSignal: ac.signal,
+      }),
+    );
+    expect(abortedParts.find((p) => p.type === "error")).toBeDefined();
+    expect(setActiveSpy).not.toHaveBeenCalled();
+    expect(live.pending.has("t1")).toBe(true);
+    expect(live.busy).toBe(false);
+    h.deps.auth = origAuth;
+
+    // Step 3: resume deferred parked-turn path cleanly; observe busy === true while driving and false once settled.
+    const step3Stream = (
+      await h.model.doStream(
+        opts([system("SYS-2"), user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
+          tools: [READ_TOOL],
+        }),
+      )
+    ).stream;
+    const reader3 = step3Stream.getReader();
+    const step3: LanguageModelV3StreamPart[] = [];
+    let sawBusyDuringDeferred = false;
+    for (;;) {
+      const { done, value } = await reader3.read();
+      if (done) break;
+      step3.push(value);
+      if (value.type === "text-delta") {
+        sawBusyDuringDeferred = live.busy === true;
+      }
+    }
+    expect(sawBusyDuringDeferred).toBe(true);
+    expect(finishOf(step3).finishReason.unified).toBe("stop");
+    expect(live.busy).toBe(false);
+  });
+
   it("opens a new agy session in the same process when history is edited", async () => {
     const h = harness([
       INIT,

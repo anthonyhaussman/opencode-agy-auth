@@ -54,6 +54,12 @@ export interface SessionContextEvent {
   options: Record<string, unknown>;
 }
 
+/** `session.hook("experimental.idle")` event. */
+export interface SessionIdleEvent {
+  sessionID: string;
+  background: ReadonlyArray<unknown>;
+}
+
 export interface OpenCodeV2SessionHook {
   (
     name: "model.request",
@@ -71,6 +77,11 @@ export interface OpenCodeV2SessionHook {
     options?: { providerID?: string },
   ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
   (
+    name: "experimental.idle",
+    handler: (ev: SessionIdleEvent) => void | Promise<void>,
+    options?: { providerID?: string },
+  ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
+  (
     name: string,
     handler: (...args: any[]) => any,
     options?: { providerID?: string },
@@ -80,6 +91,7 @@ export interface OpenCodeV2SessionHook {
 export interface OpenCodeV2SessionInfo {
   location?: { directory?: string };
   fork?: { sessionID?: string };
+  parentID?: string;
 }
 
 export interface OpenCodeV2SessionRegistry {

@@ -188,6 +188,8 @@ export class LiveSession implements PoolEntry {
   agySessionId?: string;
   currentModelId?: string;
   turn?: LiveTurn;
+  /** True only while `runLocked` holds the session lock and drives a step. */
+  busy = false;
   dead = false;
   record?: SessionRecord;
   /** True while the current agy session was resumed from the store (it already holds the history). */
