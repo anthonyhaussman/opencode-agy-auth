@@ -9,6 +9,7 @@ import type {
 } from "@ai-sdk/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AGY_ACP_PROVIDER_ID,
   AGY_SIDE_SPAWN_ARGS,
   CANCELLED_TEXT,
   FORK_HEADER,
@@ -1041,6 +1042,101 @@ describe("AgyAcpLanguageModel", () => {
     expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts[1]![0]).toContain("again");
     expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(false);
+  });
+
+  it("cancels parked turn instead of resolving pending MCP call when toolAborted is true", async () => {
+    const abortedToolResult = (id: string, value: string): LanguageModelV3Message => ({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: id,
+          toolName: "read",
+          output: { type: "text", value },
+          providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
+        } as any,
+      ],
+    });
+
+    // Subcase 1: aborted tool result alone (no trailing user message).
+    const claims = trackClaims();
+    const h1 = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        reply: { stopReason: "cancelled" },
+      },
+      PROMPT_OK,
+    ]);
+    const hist1 = [user("read a")];
+    const first1 = await run(h1, opts(hist1, { tools: [READ_TOOL] }));
+    expect(finishOf(first1).finishReason.unified).toBe("tool-calls");
+    const live1 = h1.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live1.pending) >= 1);
+    const resolve1 = vi.spyOn(live1.pending, "resolve");
+
+    const second1 = await run(
+      h1,
+      opts([...hist1, assistantCall("t1", { path: "a" }), abortedToolResult("t1", "Tool execution aborted")], {
+        tools: [READ_TOOL],
+      }),
+    );
+    expect(resolve1).not.toHaveBeenCalled();
+    expect(h1.recv("session/cancel")).toHaveLength(1);
+    expect(bridgeTexts(h1)).toEqual([CANCELLED_TEXT]);
+    expect(finishOf(second1).finishReason.unified).toBe("stop");
+    expect(second1.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["ok"]);
+    const prompts1 = promptTexts(h1);
+    expect(prompts1).toHaveLength(2);
+    expect(prompts1[1]).toHaveLength(1);
+    expect(prompts1[1]![0]).toContain("<conversation-checkpoint>");
+    expect(prompts1[1]![0]).toContain("Tool execution aborted");
+
+    // Subcase 2: aborted tool result followed by a new user message.
+    const h2 = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "b" }, toolCallId: "t2" },
+        reply: { stopReason: "cancelled" },
+      },
+      PROMPT_OK,
+    ]);
+    const hist2 = [user("read b")];
+    const first2 = await run(h2, opts(hist2, { tools: [READ_TOOL] }));
+    expect(finishOf(first2).finishReason.unified).toBe("tool-calls");
+    const live2 = h2.deps.pool.get("ses-1")!;
+    await waitFor(() => claims(live2.pending) >= 1);
+    const resolve2 = vi.spyOn(live2.pending, "resolve");
+
+    const second2 = await run(
+      h2,
+      opts(
+        [
+          ...hist2,
+          assistantCall("t2", { path: "b" }),
+          abortedToolResult("t2", "Tool execution aborted"),
+          user("skip that file"),
+        ],
+        { tools: [READ_TOOL] },
+      ),
+    );
+    expect(resolve2).not.toHaveBeenCalled();
+    expect(h2.recv("session/cancel")).toHaveLength(1);
+    expect(bridgeTexts(h2)).toEqual([CANCELLED_TEXT]);
+    expect(finishOf(second2).finishReason.unified).toBe("stop");
+    expect(second2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["ok"]);
+    const prompts2 = promptTexts(h2);
+    expect(prompts2).toHaveLength(2);
+    expect(prompts2[1]).toHaveLength(2);
+    expect(prompts2[1]![0]).toContain("<conversation-checkpoint>");
+    expect(prompts2[1]![0]).toContain("Tool execution aborted");
+    expect(prompts2[1]![1]).toBe("skip that file");
   });
 
   it("aborts mid-stream with an error part", async () => {

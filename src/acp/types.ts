@@ -44,6 +44,16 @@ export interface SessionRetryEvent {
   decision: { retry: false } | { retry: true; delay: number };
 }
 
+/** `session.hook("context")` event (OpenCode 2.4). */
+export interface SessionContextEvent {
+  sessionID: string;
+  agent?: string;
+  model?: { id?: string; providerID?: string };
+  system: Array<{ text: string; metadata?: Record<string, unknown> }>;
+  messages: Array<any>;
+  options: Record<string, unknown>;
+}
+
 export interface OpenCodeV2SessionHook {
   (
     name: "model.request",
@@ -53,6 +63,11 @@ export interface OpenCodeV2SessionHook {
   (
     name: "retry",
     handler: (ev: SessionRetryEvent) => void | Promise<void>,
+    options?: { providerID?: string },
+  ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
+  (
+    name: "context",
+    handler: (ev: SessionContextEvent) => void | Promise<void>,
     options?: { providerID?: string },
   ): Promise<OpenCodeV2Registration | void> | OpenCodeV2Registration | void;
   (

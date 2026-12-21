@@ -11,6 +11,7 @@ import {
   SESSION_HEADER,
 } from "./constants";
 import { createAgyDebugLog } from "./debug";
+import { flagContextToolErrors } from "./context-hook";
 import { resolveSoftTimeoutMs } from "./tool-timeout";
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
@@ -397,6 +398,19 @@ export async function registerAgyAcpProvider(
         (ev) => {
           if (!ev || !belongsToProvider(ev)) return;
           ev.decision = { retry: false };
+        },
+        { providerID: AGY_ACP_PROVIDER_ID },
+      ),
+    );
+
+    track(
+      await ctx.session.hook(
+        "context",
+        (ev) => {
+          if (!ev || !belongsToProvider(ev)) return;
+          if (Array.isArray(ev.messages)) {
+            ev.messages = flagContextToolErrors(ev.messages);
+          }
         },
         { providerID: AGY_ACP_PROVIDER_ID },
       ),

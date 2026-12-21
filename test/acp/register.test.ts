@@ -883,6 +883,61 @@ describe("registerAgyAcpProvider: aisdk and session hooks", () => {
     expect(other.decision).toEqual({ retry: true, delay: 1000 });
     await entry.handler(undefined);
   });
+
+  it("registers context hook that flags tool errors for google-agy-acp", async () => {
+    const { ctx, rec } = fakeCtx();
+    await register(ctx);
+    const entry = rec.sessionHooks.find((h) => h.name === "context")!;
+    expect(entry).toBeDefined();
+    expect(entry.opts).toEqual({ providerID: AGY_ACP_PROVIDER_ID });
+
+    const originalMessages = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "t1",
+            toolName: "shell",
+            result: { type: "error", value: { error: { type: "aborted" } } },
+          },
+        ],
+      },
+    ];
+    const ev: any = {
+      sessionID: "ses-1",
+      model: { id: "m1", providerID: AGY_ACP_PROVIDER_ID },
+      system: [],
+      messages: originalMessages,
+      options: {},
+    };
+    await entry.handler(ev);
+    expect(ev.messages).not.toBe(originalMessages);
+    expect(ev.messages[0].content[0].providerMetadata).toEqual({
+      [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true },
+    });
+    expect((originalMessages[0]!.content[0] as any).providerMetadata).toBeUndefined();
+
+    const otherMessages = [
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "t2", result: { type: "error", value: "err" } }],
+      },
+    ];
+    const other: any = {
+      sessionID: "ses-1",
+      model: { id: "gpt-4", providerID: "openai" },
+      system: [],
+      messages: otherMessages,
+      options: {},
+    };
+    await entry.handler(other);
+    expect(other.messages).toBe(otherMessages);
+    expect((other.messages[0].content[0] as any).providerMetadata).toBeUndefined();
+
+    await entry.handler({ model: { providerID: AGY_ACP_PROVIDER_ID }, messages: null });
+    await entry.handler(undefined);
+  });
 });
 
 describe("registerAgyAcpProvider: integration and auth", () => {
@@ -1234,12 +1289,15 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     const sdkHandle = makeHandle("sdk");
     const modelRequestHandle = makeHandle("model.request");
     const retryHandle = makeHandle("retry");
+    const contextHandle = makeHandle("context");
 
     const { ctx } = fakeCtx();
     ctx.catalog.transform = vi.fn(async () => catalogHandle);
     ctx.integration.transform = vi.fn(async () => integrationHandle);
     ctx.aisdk.hook = vi.fn(async () => sdkHandle);
-    ctx.session.hook = vi.fn(async (name: string) => (name === "model.request" ? modelRequestHandle : retryHandle));
+    ctx.session.hook = vi.fn(async (name: string) =>
+      name === "model.request" ? modelRequestHandle : name === "retry" ? retryHandle : contextHandle,
+    );
 
     const reg = await register(ctx, { pool });
     await reg.dispose();
@@ -1249,7 +1307,8 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(sdkHandle.dispose).toHaveBeenCalledTimes(1);
     expect(modelRequestHandle.dispose).toHaveBeenCalledTimes(1);
     expect(retryHandle.dispose).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(["catalog", "integration", "sdk", "model.request", "retry"]);
+    expect(contextHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["catalog", "integration", "sdk", "model.request", "retry", "context"]);
     expect(disposeAll).toHaveBeenCalledTimes(1);
   });
 
@@ -1266,6 +1325,7 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     const sdkDispose = vi.fn();
     const modelRequestDispose = vi.fn();
     const retryDispose = vi.fn(async () => {});
+    const contextDispose = vi.fn(async () => {});
 
     const { ctx } = fakeCtx({ hooks: true });
     ctx.provider.transform = vi.fn(async () => ({ dispose: providerDispose }));
@@ -1273,7 +1333,7 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     ctx.integration.transform = vi.fn(async () => ({ dispose: integrationDispose }));
     ctx.aisdk.hook = vi.fn(async () => ({ dispose: sdkDispose }));
     ctx.session.hook = vi.fn(async (name: string) => ({
-      dispose: name === "model.request" ? modelRequestDispose : retryDispose,
+      dispose: name === "model.request" ? modelRequestDispose : name === "retry" ? retryDispose : contextDispose,
     }));
 
     const reg = await register(ctx, { pool });
@@ -1285,6 +1345,7 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(sdkDispose).toHaveBeenCalledTimes(1);
     expect(modelRequestDispose).toHaveBeenCalledTimes(1);
     expect(retryDispose).toHaveBeenCalledTimes(1);
+    expect(contextDispose).toHaveBeenCalledTimes(1);
     expect(disposeAll).toHaveBeenCalledTimes(1);
   });
 
