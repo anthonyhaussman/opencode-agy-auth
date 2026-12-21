@@ -604,42 +604,52 @@ export class AgyProcessPoolRegistry<T extends PoolEntry> {
     this.cancelHandover();
     this.owners++;
     this.attachEpoch++;
-    let detachedAtEpoch: number | undefined;
+    let detached = false;
+    let handoverEpoch: number | undefined;
     let immediatePromise: Promise<void> | undefined;
 
     return {
       pool: this.pool,
       detach: (immediate = false): Promise<void> => {
-        if (detachedAtEpoch === undefined) {
-          detachedAtEpoch = this.attachEpoch;
+        if (!detached) {
+          detached = true;
           this.owners--;
-        } else if (!immediate) {
-          return Promise.resolve();
-        } else if (immediatePromise) {
-          return immediatePromise;
-        } else if (detachedAtEpoch !== this.attachEpoch) {
+          if (this.owners > 0) {
+            if (immediate) immediatePromise = Promise.resolve();
+            return Promise.resolve();
+          }
+          if (immediate) {
+            this.cancelHandover();
+            immediatePromise = this.disposePool();
+            return immediatePromise;
+          }
+          handoverEpoch = this.attachEpoch;
+          this.armHandover();
           return Promise.resolve();
         }
 
-        if (this.owners > 0) return Promise.resolve();
+        if (!immediate) return Promise.resolve();
+        if (immediatePromise) return immediatePromise;
 
-        if (immediate) {
+        if (handoverEpoch !== undefined && handoverEpoch === this.attachEpoch && this.owners === 0) {
           this.cancelHandover();
           immediatePromise = this.disposePool();
           return immediatePromise;
         }
-
-        this.armHandover();
         return Promise.resolve();
       },
     };
   }
 
   private disposePool(): Promise<void> {
-    this.activeDispose ??= this.pool.disposeAll().finally(() => {
-      this.activeDispose = undefined;
+    const prev = this.activeDispose;
+    const current = this.pool.disposeAll();
+    const combined = prev ? Promise.all([prev.catch(() => {}), current]).then(() => {}) : current;
+    const tracked: Promise<void> = combined.finally(() => {
+      if (this.activeDispose === tracked) this.activeDispose = undefined;
     });
-    return this.activeDispose;
+    this.activeDispose = tracked;
+    return tracked;
   }
 
   private armHandover(): void {
