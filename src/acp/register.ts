@@ -12,11 +12,17 @@ import {
   SESSION_HEADER,
 } from "./constants";
 import { createAgyDebugLog } from "./debug";
-import { flagContextToolErrors } from "./context-hook";
+import { flagContextToolErrors, stripDuplicateSystemInstructions } from "./context-hook";
 import { resolveSoftTimeoutMs } from "./tool-timeout";
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
-import { AgyProcessPool, AgyProcessPoolRegistry, applyAgyAuthEnv, type AcpModelInfo } from "./process";
+import {
+  AgyProcessPool,
+  AgyProcessPoolRegistry,
+  applyAgyAuthEnv,
+  type AcpModelInfo,
+  type AgyAuthMethod,
+} from "./process";
 import {
   publishStatus,
   registerIntegration,
@@ -24,7 +30,15 @@ import {
   statusFromProbe,
   type AgyAcpStatus,
 } from "./register-auth";
-import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog, sameModels, type PersistedModel } from "./register-catalog";
+import {
+  isRegistration,
+  ModelRegistry,
+  placeholderPackage,
+  registerCatalog,
+  sameModels,
+  type PersistedModel,
+  type PriceSource,
+} from "./register-catalog";
 import { lockSession, waitBounded } from "./session-lock";
 import { SessionStore, type SessionRecord } from "./session-sync";
 import { CatalogCache, StorageSessionStore } from "./storage";
@@ -104,6 +118,12 @@ function belongsToProvider(ev: any): boolean {
 function probeError(probe: AgyProbe | undefined, status: AgyAcpStatus): AgyAcpError {
   const code: AgyErrorCode = probe?.status === "missing" ? "missing" : probe?.status === "too_old" ? "too_old" : "other";
   return new AgyAcpError(code, "message" in status ? status.message : "agy CLI is not ready");
+}
+
+function priceSourceFor(method: AgyAuthMethod): PriceSource {
+  if (method === "gemini-api-key") return "google";
+  if (method === "agent-platform") return "google-vertex";
+  return undefined;
 }
 
 /**
@@ -207,6 +227,9 @@ export async function registerAgyAcpProvider(
   const reloadCatalog = catalogReloader(ctx);
   const catalogCache = ctx.storage ? new CatalogCache(ctx.storage) : undefined;
   let registryIdentity: string | undefined;
+  let currentPriceSource: PriceSource;
+  let appliedPriceSource: PriceSource;
+  let catalogRegistered = false;
   const registry = new ModelRegistry(
     () => reloadCatalog?.(),
     log,
@@ -241,8 +264,16 @@ export async function registerAgyAcpProvider(
     } else if (identity !== undefined && registryIdentity === undefined) {
       registryIdentity = identity;
     }
+    const targetPriceSource = currentPriceSource;
     const reloaded = await registry.set(models);
-    if (prevDisplayed !== undefined && !reloaded && !sameModels(prevDisplayed, registry.list())) {
+    if (reloaded) {
+      appliedPriceSource = targetPriceSource;
+      return;
+    }
+    const displayChanged = prevDisplayed !== undefined && !sameModels(prevDisplayed, registry.list());
+    const priceChanged = currentPriceSource !== appliedPriceSource;
+    if ((displayChanged || (priceChanged && catalogRegistered)) && !disposed && gen === generation) {
+      appliedPriceSource = currentPriceSource;
       await registry.reloadNow();
     }
   };
@@ -259,6 +290,7 @@ export async function registerAgyAcpProvider(
     const auth = await resolveAuth(ctx);
     if (disposed) return;
     lastIdentity = auth.identity;
+    currentPriceSource = priceSourceFor(auth.method);
     const fallback = async (): Promise<AcpModelInfo[]> => {
       const mem = lastGood.get(auth.identity);
       if (mem !== undefined) return mem;
@@ -311,10 +343,16 @@ export async function registerAgyAcpProvider(
     log,
     auth: async () => {
       const auth = await resolveAuth(ctx);
+      const nextPriceSource = priceSourceFor(auth.method);
+      const priceChanged = nextPriceSource !== currentPriceSource;
+      currentPriceSource = nextPriceSource;
       if (lastIdentity !== undefined && auth.identity !== lastIdentity) {
         lastIdentity = auth.identity;
         probing = runProbe();
         void discover();
+      } else if (priceChanged && catalogRegistered && !disposed) {
+        appliedPriceSource = currentPriceSource;
+        void registry.reloadNow();
       }
       lastIdentity = auth.identity;
       await probing;
@@ -454,6 +492,8 @@ export async function registerAgyAcpProvider(
     if (disposed) return handle;
     lastIdentity = initialAuth.identity;
     registryIdentity = initialAuth.identity;
+    currentPriceSource = priceSourceFor(initialAuth.method);
+    appliedPriceSource = currentPriceSource;
     const cached = await catalogCache.load(initialAuth.identity);
     if (disposed) return handle;
     if (cached && cached.length > 0) {
@@ -467,7 +507,16 @@ export async function registerAgyAcpProvider(
   handle.modelsReady = discover();
 
   try {
-    for (const reg of await registerCatalog(ctx, placeholderPackage(), () => registry.list())) track(reg);
+    for (const reg of await registerCatalog(
+      ctx,
+      placeholderPackage(),
+      () => registry.list(),
+      () => currentPriceSource,
+    )) {
+      track(reg);
+    }
+    appliedPriceSource = currentPriceSource;
+    catalogRegistered = true;
     track(await registerIntegration(ctx));
 
     track(
@@ -527,6 +576,9 @@ export async function registerAgyAcpProvider(
           if (!ev || !belongsToProvider(ev)) return;
           if (Array.isArray(ev.messages)) {
             ev.messages = flagContextToolErrors(ev.messages);
+          }
+          if (Array.isArray(ev.system)) {
+            ev.system = stripDuplicateSystemInstructions(ev.system);
           }
         },
         { providerID: AGY_ACP_PROVIDER_ID },

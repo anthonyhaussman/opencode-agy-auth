@@ -9,6 +9,7 @@ export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
 export const DEFAULT_CONTEXT_LIMIT = 1_048_576;
 
 export type PersistedModel = AcpModelInfo & { hidden?: boolean };
+export type PriceSource = "google" | "google-vertex" | undefined;
 
 /**
  * `aisdk:` package URL of the placeholder module. The bundle ships it as
@@ -195,12 +196,34 @@ export function applyProviderRecord(p: any, pkg: string): void {
   };
 }
 
+function cloneValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(cloneValue);
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = cloneValue(entry);
+    return out;
+  }
+  return value;
+}
+
+function lookupModelCost(upstream: unknown, modelId: string): unknown {
+  if (!upstream || typeof upstream !== "object") return undefined;
+  const record =
+    typeof (upstream as { get?: unknown }).get === "function"
+      ? (upstream as { get: (id: string) => any }).get(modelId)
+      : Object.prototype.hasOwnProperty.call(upstream, modelId)
+        ? (upstream as Record<string, any>)[modelId]
+        : undefined;
+  return record?.cost;
+}
+
 /**
  * Mutates an OpenCode model record. No variants: agy model ids already carry the
  * thinking level (`gemini-4-neon-low`), and selecting one sets agy's
- * `thought_level`. Cost is zero: agy bills the Google account, not OpenCode.
+ * `thought_level`. Cost defaults to zero for OAuth subscriptions and uses the
+ * upstream billed cost when a non-empty cost array is supplied.
  */
-export function applyModelRecord(m: any, model: PersistedModel): void {
+export function applyModelRecord(m: any, model: PersistedModel, cost?: unknown): void {
   m.id = model.modelId;
   m.modelID = model.modelId;
   m.providerID = AGY_ACP_PROVIDER_ID;
@@ -208,7 +231,10 @@ export function applyModelRecord(m: any, model: PersistedModel): void {
   m.family = family(model.modelId);
   m.capabilities = { tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] };
   m.limit = { context: model.contextLimit ?? DEFAULT_CONTEXT_LIMIT, output: 65_536 };
-  m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+  m.cost =
+    Array.isArray(cost) && cost.length > 0
+      ? cloneValue(cost)
+      : [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
   m.variants = [];
   m.status = model.hidden ? "deprecated" : "active";
   m.enabled = true;
@@ -223,11 +249,13 @@ export async function registerCatalog(
   ctx: any,
   pkg: string,
   models: () => PersistedModel[],
+  priceSource?: () => PriceSource,
 ): Promise<OpenCodeV2Registration[]> {
-  const applyModels = (target: any): boolean => {
+  const applyModels = (target: any, upstream?: unknown): boolean => {
     if (typeof target?.update !== "function") return false;
     for (const info of models()) {
-      target.update(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
+      const cost = lookupModelCost(upstream, info.modelId);
+      target.update(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info, cost));
     }
     return true;
   };
@@ -235,13 +263,16 @@ export async function registerCatalog(
   // pre-plugin model transforms (e.g. `opencode.provider.claude-context-caps`) and config aliases see
   // them, falling back to model.transform only when the provider editor lacks `models.update`.
   let modelsRegisteredInProvider = false;
+  let upstreamModels: unknown;
   const provider = (editor: any) => {
     editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
-    modelsRegisteredInProvider = applyModels(editor?.models);
+    const source = priceSource?.();
+    upstreamModels = source ? editor?.get?.(source)?.models : undefined;
+    modelsRegisteredInProvider = applyModels(editor?.models, upstreamModels);
   };
   const model = (editor: any) => {
     if (modelsRegisteredInProvider) return;
-    applyModels(editor);
+    applyModels(editor, upstreamModels);
   };
   const handles: unknown[] = [];
   if (ctx.provider?.transform) {
@@ -265,7 +296,7 @@ export async function registerCatalog(
     handles.push(
       await ctx.catalog?.transform?.((draft: any) => {
         provider(draft?.provider);
-        if (!modelsRegisteredInProvider) applyModels(draft?.model);
+        if (!modelsRegisteredInProvider) applyModels(draft?.model, upstreamModels);
       }),
     );
   }
