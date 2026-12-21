@@ -13,7 +13,7 @@ import { registerAgyAcpProvider, type AgyAcpRegistration } from "../../src/acp/r
 import { AGY_ACP_AUTH_METHODS } from "../../src/acp/register-auth";
 import { placeholderPackage } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
-import { AgyProcessPool } from "../../src/acp/process";
+import { AgyProcessPool, AgyProcessPoolRegistry } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
 import { StorageSessionStore } from "../../src/acp/storage";
@@ -2750,5 +2750,125 @@ describe("registerAgyAcpProvider: ctx.storage persistence & catalog cache", () =
       }),
     ).resolves.toBeUndefined();
     await expect(reg.deps.store.delete("ses-1")).resolves.toBeUndefined();
+  });
+});
+
+describe("registerAgyAcpProvider: poolRegistry reload handover", () => {
+  async function registerShared(ctx: any, overrides: Record<string, unknown> = {}) {
+    const reg = await registerAgyAcpProvider(ctx, {
+      probe: async () => ready(),
+      installer: async () => {},
+      store: new SessionStore(path.join(dir, "sessions.json")),
+      log: vi.fn(),
+      listModels: async () => ({ models: [], recognized: true }),
+      modelsStartupWaitMs: 0,
+      ...overrides,
+    } as any);
+    regs.push(reg);
+    await reg.ready;
+    return reg;
+  }
+
+  it("adopts warm processes across dispose and re-register when sharing a poolRegistry", async () => {
+    const poolRegistry = new AgyProcessPoolRegistry<any>(5_000);
+    const { ctx: ctx1 } = fakeCtx();
+    const reg1 = await registerShared(ctx1, { poolRegistry });
+
+    const warm = { disposed: 0, dispose: async () => void warm.disposed++ };
+    await reg1.deps.pool.acquire("ses-warm", "fp", async () => warm as any);
+
+    await reg1.dispose();
+    expect(warm.disposed).toBe(0);
+
+    const { ctx: ctx2 } = fakeCtx();
+    const reg2 = await registerShared(ctx2, { poolRegistry });
+    expect(reg2.deps.pool).toBe(reg1.deps.pool);
+    expect(reg2.deps.pool.get("ses-warm")).toBe(warm);
+
+    await reg2.dispose();
+    await poolRegistry.attach().detach(true);
+  });
+
+  it("disposes poolRegistry immediately on location.shutdown", async () => {
+    const events = createEventStream();
+    const poolRegistry = new AgyProcessPoolRegistry<any>(60_000);
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+
+    const reg = await registerShared(ctx, { poolRegistry });
+    const warm = { disposed: 0, dispose: async () => void warm.disposed++ };
+    await reg.deps.pool.acquire("ses-live", "fp", async () => warm as any);
+
+    events.push({ type: "location.shutdown", data: {} });
+    await vi.waitFor(() => expect(warm.disposed).toBe(1));
+    expect(reg.deps.pool.get("ses-live")).toBeUndefined();
+  });
+
+  it("location.shutdown with shared poolRegistry does not kill another active location's sessions", async () => {
+    const events1 = createEventStream();
+    const events2 = createEventStream();
+    const poolRegistry = new AgyProcessPoolRegistry<any>(60_000);
+    const { ctx: ctx1 } = fakeCtx();
+    const { ctx: ctx2 } = fakeCtx();
+    ctx1.location = { directory: path.join(dir, "loc-1") };
+    ctx2.location = { directory: path.join(dir, "loc-2") };
+    ctx1.event = { subscribe: events1.subscribe };
+    ctx2.event = { subscribe: events2.subscribe };
+
+    const reg1 = await registerShared(ctx1, { poolRegistry });
+    await registerShared(ctx2, { poolRegistry });
+    const warm = { disposed: 0, dispose: async () => void warm.disposed++ };
+    await reg1.deps.pool.acquire("ses-shared", "fp", async () => warm as any);
+
+    events1.push({ type: "location.shutdown", location: { directory: ctx1.location.directory }, data: {} });
+    await vi.waitFor(() => expect(events1.opts?.signal?.aborted).toBe(true));
+    expect(warm.disposed).toBe(0);
+
+    events2.push({ type: "location.shutdown", location: { directory: ctx2.location.directory }, data: {} });
+    await vi.waitFor(() => expect(warm.disposed).toBe(1));
+  });
+
+  it("remote workspace skips attaching to poolRegistry so local shutdown still disposes immediately", async () => {
+    const events = createEventStream();
+    const poolRegistry = new AgyProcessPoolRegistry<any>(60_000);
+    const { ctx: localCtx } = fakeCtx();
+    localCtx.event = { subscribe: events.subscribe };
+    const { ctx: remoteCtx } = fakeCtx({ workspaceID: "wrk_remote" });
+
+    const localReg = await registerShared(localCtx, { poolRegistry });
+    const remoteReg = await registerShared(remoteCtx, { poolRegistry });
+    expect(remoteReg.deps.pool).not.toBe(localReg.deps.pool);
+
+    const warm = { disposed: 0, dispose: async () => void warm.disposed++ };
+    await localReg.deps.pool.acquire("ses-local", "fp", async () => warm as any);
+
+    events.push({ type: "location.shutdown", data: {} });
+    await vi.waitFor(() => expect(warm.disposed).toBe(1));
+  });
+
+  it("explicit pool override takes precedence over poolRegistry and disposes immediately on handle.dispose", async () => {
+    const pool = new AgyProcessPool<any>();
+    const poolRegistry = new AgyProcessPoolRegistry<any>(60_000);
+    const attachSpy = vi.spyOn(poolRegistry, "attach");
+    const { ctx } = fakeCtx();
+
+    const reg = await registerShared(ctx, { pool, poolRegistry });
+    expect(reg.deps.pool).toBe(pool);
+    expect(attachSpy).not.toHaveBeenCalled();
+
+    const warm = { disposed: 0, dispose: async () => void warm.disposed++ };
+    await reg.deps.pool.acquire("ses-explicit", "fp", async () => warm as any);
+    await reg.dispose();
+    expect(warm.disposed).toBe(1);
+  });
+
+  it("isolated pool without poolRegistry disposes immediately on handle.dispose", async () => {
+    const { ctx } = fakeCtx();
+    const reg = await registerShared(ctx);
+    const warm = { disposed: 0, dispose: async () => void warm.disposed++ };
+    await reg.deps.pool.acquire("ses-isolated", "fp", async () => warm as any);
+
+    await reg.dispose();
+    expect(warm.disposed).toBe(1);
   });
 });

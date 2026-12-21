@@ -4,7 +4,9 @@ import path from "node:path";
 export const AGY_ACP_PROVIDER_ID = "google-agy-acp";
 export const MIN_AGY_VERSION = "1.5.10";
 
-export const STARTUP_TIMEOUT_MS = 30_000;
+export const STARTUP_TIMEOUT_MS = 60_000;
+/** How long warm agy processes stay alive across plugin reload when no owner is attached. */
+export const HANDOVER_TIMEOUT_MS = 10_000;
 export const RPC_CONTROL_TIMEOUT_MS = 30_000;
 export const SESSION_CLOSE_TIMEOUT_MS = 5_000;
 export const IDLE_TIMEOUT_MS = 300_000;

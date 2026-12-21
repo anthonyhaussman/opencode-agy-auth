@@ -2,11 +2,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
-import { RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../src/acp/constants";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { HANDOVER_TIMEOUT_MS, RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../src/acp/constants";
 import {
   AgyAcpProcess,
   AgyProcessPool,
+  AgyProcessPoolRegistry,
   applyAgyAuthEnv,
   buildAgyEnv,
   fitPromptBlocks,
@@ -826,5 +827,134 @@ describe("AgyProcessPool", () => {
     const next = pool.acquire("y", "f2", async () => entry("n"));
     await expect(bad).rejects.toThrow("e");
     expect((await next).name).toBe("n");
+  });
+});
+
+describe("AgyProcessPoolRegistry", () => {
+  function entry(name: string) {
+    const e = { name, disposed: 0, dispose: async () => void e.disposed++ };
+    return e;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps warm pool alive across detach + re-attach within handoverMs", async () => {
+    vi.useFakeTimers();
+    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+    const h1 = registry.attach();
+    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
+
+    await h1.detach();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(warm.disposed).toBe(0);
+    expect(h1.pool.get("s1")).toBe(warm);
+
+    const h2 = registry.attach();
+    expect(h2.pool).toBe(h1.pool);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(warm.disposed).toBe(0);
+    expect(h2.pool.get("s1")).toBe(warm);
+
+    await h2.detach(true);
+    expect(warm.disposed).toBe(1);
+  });
+
+  it("disposes pool after handoverMs when no new owner attaches", async () => {
+    vi.useFakeTimers();
+    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>();
+    const h1 = registry.attach();
+    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
+
+    await h1.detach(false);
+    await vi.advanceTimersByTimeAsync(HANDOVER_TIMEOUT_MS - 1);
+    expect(warm.disposed).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(warm.disposed).toBe(1);
+    expect(h1.pool.get("s1")).toBeUndefined();
+  });
+
+  it("disposes immediately when detach(true) is called", async () => {
+    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(60_000);
+    const h1 = registry.attach();
+    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
+
+    await h1.detach(true);
+    expect(warm.disposed).toBe(1);
+    expect(h1.pool.get("s1")).toBeUndefined();
+  });
+
+  it("detach is idempotent and detach(true) cancels pending handover from earlier detach(false)", async () => {
+    vi.useFakeTimers();
+    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+    const h1 = registry.attach();
+    const h2 = registry.attach();
+    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
+
+    // Calling detach(false) twice on h1 must not decrement owners twice.
+    await h1.detach(false);
+    await h1.detach(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(warm.disposed).toBe(0);
+
+    // Detaching h2 starts handover; calling detach(true) on h2 cancels the timer and disposes immediately.
+    await h2.detach(false);
+    expect(warm.disposed).toBe(0);
+    await Promise.all([h2.detach(true), h2.detach(true)]);
+    expect(warm.disposed).toBe(1);
+  });
+
+  it("detach(true) does not dispose the pool while another owner is still attached", async () => {
+    vi.useFakeTimers();
+    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+    const h1 = registry.attach();
+    const h2 = registry.attach();
+    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
+
+    await h1.detach(true);
+    expect(warm.disposed).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(warm.disposed).toBe(0);
+
+    await h2.detach(true);
+    expect(warm.disposed).toBe(1);
+  });
+
+  it("stale handle detach(true) after a newer attach does not disrupt the newer owner's handover", async () => {
+    vi.useFakeTimers();
+    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+    const h1 = registry.attach();
+    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
+    await h1.detach(false);
+
+    const h2 = registry.attach();
+    await h2.detach(false);
+
+    // Stale h1 calling detach(true) must not cancel h2's handover window.
+    await h1.detach(true);
+    expect(warm.disposed).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(warm.disposed).toBe(1);
+  });
+
+  it("swallows pool.disposeAll rejection when handover timer fires", async () => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(50);
+      const h1 = registry.attach();
+      vi.spyOn(h1.pool, "disposeAll").mockRejectedValueOnce(new Error("timer dispose boom"));
+
+      await h1.detach(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
