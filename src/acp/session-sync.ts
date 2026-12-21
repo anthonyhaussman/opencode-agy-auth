@@ -125,8 +125,31 @@ function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex");
 }
 
+function visibleContent(content: LanguageModelV3Message["content"]): unknown {
+  if (!Array.isArray(content)) return content;
+  const out: unknown[] = [];
+  let pendingText = "";
+  const flushText = (): void => {
+    if (pendingText.length > 0) {
+      out.push({ type: "text", text: pendingText });
+      pendingText = "";
+    }
+  };
+  for (const part of content) {
+    if (part.type === "reasoning") continue;
+    if (part.type === "text") {
+      pendingText += part.text;
+      continue;
+    }
+    flushText();
+    out.push(toCanonical(part));
+  }
+  flushText();
+  return out;
+}
+
 export function hashMessage(m: LanguageModelV3Message): string {
-  return sha256(canonicalJson({ role: m.role, content: m.content }));
+  return sha256(canonicalJson({ role: m.role, content: visibleContent(m.content) }));
 }
 
 function sortTools(tools: BridgeToolDef[]): BridgeToolDef[] {
