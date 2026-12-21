@@ -169,6 +169,13 @@ export interface OpenCodeV2IntegrationConnection {
   }) => Promise<void> | void;
 }
 
+export interface OpenCodeV2StorageDomain {
+  get: (key: string) => Promise<string | undefined> | string | undefined;
+  set: (key: string, value: string) => Promise<void> | void;
+  remove: (key: string) => Promise<void> | void;
+  scan?: (prefix?: string) => Promise<Record<string, string>> | Record<string, string>;
+}
+
 export interface OpenCodeV2PluginContext {
   /** `reload()` re-runs every catalog transform (legacy OpenCode v2 promise plugins). */
   catalog?: OpenCodeV2TransformRegistry & { reload?: () => Promise<void> | void };
@@ -180,6 +187,7 @@ export interface OpenCodeV2PluginContext {
   command: OpenCodeV2TransformRegistry;
   session: OpenCodeV2SessionRegistry;
   event?: OpenCodeV2EventRegistry;
+  storage?: OpenCodeV2StorageDomain;
   aisdk?: {
     hook: (
       name: "sdk" | "language",

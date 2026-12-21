@@ -30,9 +30,15 @@ export interface SessionRecord {
   updatedAt: number;
 }
 
-const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
-export class SessionStore {
+export interface SessionStoreLike {
+  get(id: string): Promise<SessionRecord | undefined>;
+  set(id: string, r: SessionRecord): Promise<void>;
+  delete(id: string): Promise<void>;
+}
+
+export class SessionStore implements SessionStoreLike {
   readonly filePath: string;
   private chain: Promise<unknown> = Promise.resolve();
 
@@ -53,7 +59,7 @@ export class SessionStore {
   }
 
   private async save(data: Record<string, SessionRecord>): Promise<void> {
-    const cutoff = Date.now() - MAX_AGE_MS;
+    const cutoff = Date.now() - SESSION_MAX_AGE_MS;
     const kept: Record<string, SessionRecord> = {};
     for (const [id, r] of Object.entries(data)) {
       if (typeof r?.updatedAt === "number" && r.updatedAt >= cutoff) kept[id] = r;

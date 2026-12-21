@@ -219,6 +219,113 @@ describe("ModelRegistry", () => {
     expect(log.mock.calls[0]?.[1]).toContain("catalog reload");
     expect(log.mock.calls[0]?.[1]).toContain("reload boom");
   });
+
+  it("retains previously listed models as deprecated (hidden) when omitted from a newer non-empty agy models list", async () => {
+    const reload = vi.fn();
+    const onPersist = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn(), onPersist);
+    await reg.set(A);
+    await reg.setContextLimit("m2", 500_000);
+    reload.mockClear();
+    onPersist.mockClear();
+
+    await expect(reg.set([A[0]!, { modelId: "m3", name: "Model Three" }])).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([
+      { modelId: "m1", name: "Model One" },
+      { modelId: "m3", name: "Model Three" },
+      { modelId: "m2", contextLimit: 500_000, hidden: true },
+    ]);
+    expect(onPersist).toHaveBeenCalledTimes(1);
+    expect(onPersist).toHaveBeenCalledWith(reg.list());
+
+    // Repeating the same active list keeps m2 hidden without reloading or persisting again.
+    await expect(reg.set([A[0]!, { modelId: "m3", name: "Model Three" }, { modelId: "m3", name: "Dup" }])).resolves.toBe(
+      false,
+    );
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(onPersist).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears list (including deprecated models) when set([]) is called without calling onPersist", async () => {
+    const reload = vi.fn();
+    const onPersist = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn(), onPersist);
+    await reg.set(A);
+    await reg.set([A[0]!]);
+    expect(reg.list()).toEqual([A[0]!, { modelId: "m2", hidden: true }]);
+    reload.mockClear();
+    onPersist.mockClear();
+
+    await expect(reg.set([])).resolves.toBe(true);
+    expect(reg.list()).toEqual([]);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(onPersist).not.toHaveBeenCalled();
+
+    // Repeated set([]) is a no-op.
+    await expect(reg.set([])).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("un-deprecates a model when it reappears in agy models", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set(A);
+    await reg.set([A[0]!]);
+    expect(reg.list()).toEqual([A[0]!, { modelId: "m2", hidden: true }]);
+    reload.mockClear();
+
+    await expect(reg.set(A)).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual(A);
+  });
+
+  it("hydrate populates list and contextLimits without triggering reload or onPersist, and resets prior contextLimits", async () => {
+    const reload = vi.fn();
+    const onPersist = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn(), onPersist);
+
+    await reg.setContextLimit("m-prior", 250_000);
+    const input = [
+      { modelId: "m1", name: "Model One", contextLimit: 500_000 },
+      { modelId: "m2", name: "Old", hidden: true },
+    ];
+    reg.hydrate(input);
+    input.push({ modelId: "m3", name: "Mutated" });
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(onPersist).not.toHaveBeenCalled();
+    expect(reg.list()).toEqual([
+      { modelId: "m1", name: "Model One", contextLimit: 500_000 },
+      { modelId: "m2", name: "Old", hidden: true },
+    ]);
+
+    // Matching set() preserves hydrated contextLimit and hidden model without reloading.
+    await expect(reg.set([{ modelId: "m1", name: "Model One" }])).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+
+    // Prior account's contextLimit was cleared by hydrate.
+    await expect(reg.set([{ modelId: "m1", name: "Model One" }, { modelId: "m-prior" }])).resolves.toBe(true);
+    expect(reg.list().find((m) => m.modelId === "m-prior")?.contextLimit).toBeUndefined();
+  });
+
+  it("onPersist runs on setContextLimit and logs persist failures without throwing", async () => {
+    const log = vi.fn();
+    const onPersist = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("async persist fail"))
+      .mockImplementationOnce(() => {
+        throw new Error("sync persist fail");
+      });
+    const reg = new ModelRegistry(vi.fn(), log, onPersist);
+
+    await expect(reg.set([{ modelId: "claude-sonnet", name: "Claude" }])).resolves.toBe(true);
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(true);
+    expect(onPersist).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log.mock.calls[0]?.[1]).toContain("catalog persist");
+    expect(log.mock.calls[1]?.[1]).toContain("catalog persist");
+  });
 });
 
 describe("applyProviderRecord", () => {
@@ -267,6 +374,17 @@ describe("applyModelRecord", () => {
       output: ["text"],
     });
     expect(record.limit).toEqual({ context: 1_000_000, output: 65_536 });
+  });
+
+  it("sets status to deprecated when hidden is true and active otherwise", () => {
+    const activeRecord: any = {};
+    applyModelRecord(activeRecord, { modelId: "m1", name: "Active" });
+    expect(activeRecord.status).toBe("active");
+
+    const deprecatedRecord: any = {};
+    applyModelRecord(deprecatedRecord, { modelId: "m2", name: "Deprecated", hidden: true });
+    expect(deprecatedRecord.status).toBe("deprecated");
+    expect(deprecatedRecord.enabled).toBe(true);
   });
 });
 

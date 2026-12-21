@@ -24,9 +24,10 @@ import {
   statusFromProbe,
   type AgyAcpStatus,
 } from "./register-auth";
-import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
+import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog, sameModels, type PersistedModel } from "./register-catalog";
 import { lockSession, waitBounded } from "./session-lock";
 import { SessionStore, type SessionRecord } from "./session-sync";
+import { CatalogCache, StorageSessionStore } from "./storage";
 
 export type { AgyAcpStatus } from "./register-auth";
 
@@ -200,21 +201,49 @@ export async function registerAgyAcpProvider(
   // Hosts expose reload either on `catalog` or on `provider` and `model`
   // (OpenCode 2.3.x); undefined means the host cannot reload at all.
   const reloadCatalog = catalogReloader(ctx);
-  const registry = new ModelRegistry(() => reloadCatalog?.(), log);
+  const catalogCache = ctx.storage ? new CatalogCache(ctx.storage) : undefined;
+  let registryIdentity: string | undefined;
+  const registry = new ModelRegistry(
+    () => reloadCatalog?.(),
+    log,
+    catalogCache
+      ? (models) => {
+          if (registryIdentity !== undefined) return catalogCache.save(registryIdentity, models);
+        }
+      : undefined,
+  );
 
   // Every model list (discovery or session/new) takes a generation; a list from
   // an older generation never overwrites a newer one.
   let generation = 0;
-  // Last list that worked, per account, kept in memory only. A transient
+  // Last list that worked, per account, kept in memory. A transient
   // `agy models` failure restores it instead of emptying the picker.
   const lastGood = new Map<string, AcpModelInfo[]>();
-  const setModels = async (gen: number, models: AcpModelInfo[], identity?: string): Promise<void> => {
+  const setModels = async (
+    gen: number,
+    models: AcpModelInfo[],
+    opts: { identity?: string; rememberGood?: boolean } = {},
+  ): Promise<void> => {
     if (disposed || gen !== generation) return;
-    if (identity !== undefined) lastGood.set(identity, models);
-    await registry.set(models);
+    const { identity, rememberGood = false } = opts;
+    if (rememberGood && identity !== undefined) lastGood.set(identity, models);
+    let prevDisplayed: PersistedModel[] | undefined;
+    if (identity !== undefined && registryIdentity !== undefined && identity !== registryIdentity) {
+      const cached = catalogCache ? ((await catalogCache.load(identity)) ?? []) : [];
+      if (disposed || gen !== generation) return;
+      prevDisplayed = registry.list();
+      registry.hydrate(cached);
+      registryIdentity = identity;
+    } else if (identity !== undefined && registryIdentity === undefined) {
+      registryIdentity = identity;
+    }
+    const reloaded = await registry.set(models);
+    if (prevDisplayed !== undefined && !reloaded && !sameModels(prevDisplayed, registry.list())) {
+      await registry.reloadNow();
+    }
   };
 
-  // The catalog lists what agy reports; no file cache, no static fallback list.
+  // The catalog lists what agy reports (hydrated from ctx.storage when present).
   const discover = async (): Promise<void> => {
     const gen = ++generation;
     await probing;
@@ -226,27 +255,32 @@ export async function registerAgyAcpProvider(
     const auth = await resolveAuth(ctx);
     if (disposed) return;
     lastIdentity = auth.identity;
-    const fallback = (): AcpModelInfo[] => lastGood.get(auth.identity) ?? [];
+    const fallback = async (): Promise<AcpModelInfo[]> => {
+      const mem = lastGood.get(auth.identity);
+      if (mem !== undefined) return mem;
+      const persisted = await catalogCache?.load(auth.identity);
+      return persisted ? persisted.filter((m) => !m.hidden) : [];
+    };
     try {
       const authEnv = applyAgyAuthEnv(env, { authMethod: auth.method, ...(auth.apiKey === undefined ? {} : { apiKey: auth.apiKey }) });
       const result = await listModels(probe.path, authEnv);
       if (disposed) return;
       if (!result.recognized) {
         log("warn", "agy-acp: unrecognized agy models output");
-        await setModels(gen, fallback());
+        await setModels(gen, await fallback(), { identity: auth.identity });
         return;
       }
-      await setModels(gen, result.models, auth.identity);
+      await setModels(gen, result.models, { identity: auth.identity, rememberGood: true });
     } catch (error) {
       if (disposed) return;
       log("warn", `agy-acp: agy models failed: ${error instanceof Error ? error.message : String(error)}`);
-      await setModels(gen, fallback());
+      await setModels(gen, await fallback(), { identity: auth.identity });
     }
   };
 
   const deps: AgyAcpDeps = {
     pool: depOverrides.pool ?? new AgyProcessPool<LiveSession>(),
-    store: depOverrides.store ?? new SessionStore(),
+    store: depOverrides.store ?? (ctx.storage ? new StorageSessionStore(ctx.storage) : new SessionStore()),
     agyPath: "agy",
     cwd: depOverrides.cwd ?? ctx.location?.directory ?? ctx.location?.root ?? process.cwd(),
     resolveCwd: async (sessionID: string) => {
@@ -293,7 +327,7 @@ export async function registerAgyAcpProvider(
     },
     onModels: (models) => {
       if (models.length === 0) return;
-      void setModels(++generation, models, lastIdentity);
+      void setModels(++generation, models, { identity: lastIdentity, rememberGood: true });
     },
     onContextLimit: (modelId, size) => {
       if (disposed) return;
@@ -405,6 +439,19 @@ export async function registerAgyAcpProvider(
 
   if (!reloadCatalog) {
     log("warn", "agy-acp: host cannot reload the catalog; model list changes appear after restart");
+  }
+  if (catalogCache) {
+    const initialAuth = await resolveAuth(ctx);
+    if (disposed) return handle;
+    lastIdentity = initialAuth.identity;
+    registryIdentity = initialAuth.identity;
+    const cached = await catalogCache.load(initialAuth.identity);
+    if (disposed) return handle;
+    if (cached && cached.length > 0) {
+      registry.hydrate(cached);
+      const activeCached = cached.filter((m) => !m.hidden);
+      if (activeCached.length > 0) lastGood.set(initialAuth.identity, activeCached);
+    }
   }
   probing = runProbe();
   handle.ready = probing;
@@ -615,17 +662,19 @@ export async function registerAgyAcpProvider(
   }
 
   // Hosts resolve `opencode run -m` and default models right after setup, so give
-  // the first `agy models` a bounded head start; a slow agy still fills the
-  // catalog later through the reload.
-  let waitTimer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = await Promise.race([
-    handle.modelsReady.then(() => false),
-    new Promise<boolean>((resolve) => {
-      waitTimer = setTimeout(() => resolve(true), modelsStartupWaitMs);
-    }),
-  ]);
-  clearTimeout(waitTimer);
-  if (timedOut) log("warn", "agy-acp: agy models still running; models appear when it finishes");
+  // the first `agy models` a bounded head start when no cached catalog was
+  // hydrated; a slow agy still fills or refreshes the catalog later through reload.
+  if (registry.list().length === 0) {
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      handle.modelsReady.then(() => false),
+      new Promise<boolean>((resolve) => {
+        waitTimer = setTimeout(() => resolve(true), modelsStartupWaitMs);
+      }),
+    ]);
+    clearTimeout(waitTimer);
+    if (timedOut) log("warn", "agy-acp: agy models still running; models appear when it finishes");
+  }
   return handle;
 }
 

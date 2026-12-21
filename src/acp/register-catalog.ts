@@ -8,6 +8,8 @@ import type { OpenCodeV2Registration } from "./types";
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
 export const DEFAULT_CONTEXT_LIMIT = 1_048_576;
 
+export type PersistedModel = AcpModelInfo & { hidden?: boolean };
+
 /**
  * `aisdk:` package URL of the placeholder module. The bundle ships it as
  * `dist/sdk-placeholder.js` next to `dist/index.js`; from source (tests) the
@@ -21,37 +23,68 @@ export function placeholderPackage(base: string = import.meta.url): string {
 
 // Order-insensitive: `agy models` and session/new may list the same models in a
 // different order, which must not churn the catalog.
-function sameModels(a: readonly AcpModelInfo[], b: readonly AcpModelInfo[]): boolean {
+export function sameModels(a: readonly PersistedModel[], b: readonly PersistedModel[]): boolean {
   if (a.length !== b.length) return false;
   const byId = new Map(a.map((m) => [m.modelId, m]));
   return (
     byId.size === b.length &&
     b.every((m) => {
       const existing = byId.get(m.modelId);
-      return existing !== undefined && existing.name === m.name && existing.contextLimit === m.contextLimit;
+      return (
+        existing !== undefined &&
+        existing.name === m.name &&
+        existing.contextLimit === m.contextLimit &&
+        Boolean(existing.hidden) === Boolean(m.hidden)
+      );
     })
   );
 }
 
+function validContextLimit(limit: unknown): number | undefined {
+  return typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? limit : undefined;
+}
+
 /**
- * In-memory list of the models agy reports. The catalog transform reads it on
+ * In-memory list of the models agy reports (plus deprecated models retained
+ * from earlier lists for the same account). The catalog transform reads it on
  * every run; `set` asks the host to re-run the transform when the list changes.
- * Nothing is persisted: when agy cannot be asked, the provider has no models.
  */
 export class ModelRegistry {
-  private models: AcpModelInfo[] = [];
+  private models: PersistedModel[] = [];
   private readonly contextLimits = new Map<string, number>();
 
   constructor(
     private readonly reload: () => Promise<void> | void,
     private readonly log: (level: "warn", msg: string) => void,
+    private readonly onPersist?: (models: PersistedModel[]) => Promise<void> | void,
   ) {}
 
-  list(): AcpModelInfo[] {
+  list(): PersistedModel[] {
     return this.models;
   }
 
-  private async triggerReload(): Promise<void> {
+  /** Populates models and learned context limits from cache without reloading or persisting. */
+  hydrate(models: readonly PersistedModel[]): void {
+    this.contextLimits.clear();
+    const seen = new Set<string>();
+    const normalized: PersistedModel[] = [];
+    for (const m of models) {
+      if (!m.modelId || seen.has(m.modelId)) continue;
+      seen.add(m.modelId);
+      const limit = validContextLimit(m.contextLimit);
+      if (limit !== undefined) this.contextLimits.set(m.modelId, limit);
+      normalized.push({
+        modelId: m.modelId,
+        ...(m.name === undefined ? {} : { name: m.name }),
+        ...(limit === undefined ? {} : { contextLimit: limit }),
+        ...(m.hidden ? { hidden: true } : {}),
+      });
+    }
+    this.models = normalized;
+  }
+
+  /** Triggers a catalog reload and logs failures instead of throwing. */
+  async reloadNow(): Promise<void> {
     try {
       await this.reload();
     } catch (err) {
@@ -59,22 +92,58 @@ export class ModelRegistry {
     }
   }
 
-  /** Replaces the list; reloads the catalog only when ids, names, or limits changed. Returns whether it changed. */
-  async set(models: AcpModelInfo[]): Promise<boolean> {
-    for (const m of models) {
-      if (typeof m.contextLimit === "number" && Number.isInteger(m.contextLimit) && m.contextLimit > 0) {
-        this.contextLimits.set(m.modelId, m.contextLimit);
-      }
+  private async triggerPersist(): Promise<void> {
+    if (!this.onPersist || this.models.length === 0) return;
+    const snapshot = this.models.map((m) => ({ ...m }));
+    try {
+      await this.onPersist(snapshot);
+    } catch (err) {
+      this.log("warn", `agy-acp: catalog persist failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const normalized: AcpModelInfo[] = models.map((m) => {
+  }
+
+  /**
+   * Updates the list; non-empty updates retain omitted previous models as
+   * `hidden: true` (deprecated), while `set([])` clears the list. Reloads only
+   * when ids, names, limits, or hidden flags changed. Returns whether it changed.
+   */
+  async set(models: AcpModelInfo[]): Promise<boolean> {
+    if (models.length === 0) {
+      if (this.models.length === 0) return false;
+      this.models = [];
+      await this.reloadNow();
+      return true;
+    }
+    for (const m of models) {
+      const limit = validContextLimit(m.contextLimit);
+      if (limit !== undefined) this.contextLimits.set(m.modelId, limit);
+    }
+    const incomingIds = new Set<string>();
+    const normalized: PersistedModel[] = [];
+    for (const m of models) {
+      if (incomingIds.has(m.modelId)) continue;
+      incomingIds.add(m.modelId);
       const limit = this.contextLimits.get(m.modelId);
-      return limit === undefined
-        ? { modelId: m.modelId, ...(m.name === undefined ? {} : { name: m.name }) }
-        : { modelId: m.modelId, ...(m.name === undefined ? {} : { name: m.name }), contextLimit: limit };
-    });
+      normalized.push({
+        modelId: m.modelId,
+        ...(m.name === undefined ? {} : { name: m.name }),
+        ...(limit === undefined ? {} : { contextLimit: limit }),
+      });
+    }
+    for (const prev of this.models) {
+      if (incomingIds.has(prev.modelId)) continue;
+      const limit = this.contextLimits.get(prev.modelId) ?? validContextLimit(prev.contextLimit);
+      normalized.push({
+        modelId: prev.modelId,
+        ...(prev.name === undefined ? {} : { name: prev.name }),
+        ...(limit === undefined ? {} : { contextLimit: limit }),
+        hidden: true,
+      });
+    }
     if (sameModels(this.models, normalized)) return false;
     this.models = normalized;
-    await this.triggerReload();
+    await this.triggerPersist();
+    await this.reloadNow();
     return true;
   }
 
@@ -88,9 +157,12 @@ export class ModelRegistry {
     const prevEffective = prevKnown ?? DEFAULT_CONTEXT_LIMIT;
     this.contextLimits.set(modelId, limit);
     const match = this.models.find((m) => m.modelId === modelId);
-    if (match) match.contextLimit = limit;
+    if (match) {
+      match.contextLimit = limit;
+      await this.triggerPersist();
+    }
     if (!match || limit === prevEffective) return false;
-    await this.triggerReload();
+    await this.reloadNow();
     return true;
   }
 }
@@ -128,7 +200,7 @@ export function applyProviderRecord(p: any, pkg: string): void {
  * thinking level (`gemini-4-neon-low`), and selecting one sets agy's
  * `thought_level`. Cost is zero: agy bills the Google account, not OpenCode.
  */
-export function applyModelRecord(m: any, model: AcpModelInfo): void {
+export function applyModelRecord(m: any, model: PersistedModel): void {
   m.id = model.modelId;
   m.modelID = model.modelId;
   m.providerID = AGY_ACP_PROVIDER_ID;
@@ -138,7 +210,7 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.limit = { context: model.contextLimit ?? DEFAULT_CONTEXT_LIMIT, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
   m.variants = [];
-  m.status = "active";
+  m.status = model.hidden ? "deprecated" : "active";
   m.enabled = true;
 }
 
@@ -150,7 +222,7 @@ export function isRegistration(value: unknown): value is OpenCodeV2Registration 
 export async function registerCatalog(
   ctx: any,
   pkg: string,
-  models: () => AcpModelInfo[],
+  models: () => PersistedModel[],
 ): Promise<OpenCodeV2Registration[]> {
   const applyModels = (target: any): boolean => {
     if (typeof target?.update !== "function") return false;
