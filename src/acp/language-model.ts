@@ -16,7 +16,7 @@ import {
   SESSION_HEADER,
   SIDE_POOL_KEY,
 } from "./constants";
-import { AgyAcpError, toAgyError } from "./errors";
+import { AgyAcpError, toAgyError, toStreamError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock, PromptResult } from "./process";
@@ -315,7 +315,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         await this.runSession(o, ctx, ctx.key, out);
       }
     } catch (error) {
-      out.error(toAgyError(error));
+      out.error(toStreamError(error, this.deps.now?.()));
     }
     out.close();
   }
@@ -790,7 +790,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         const key = live.config.key;
         if (key !== undefined && this.deps.pool.get(key) === live) await this.deps.pool.release(key);
       }
-      out.error(error);
+      out.error(toStreamError(error, this.deps.now?.()));
       return { kind: "ended" };
     }
     const limit = turn.mapper.rateLimit;
@@ -800,7 +800,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       const hint = /usage limit reached|quota reached|NON_RETRYABLE_QUOTA_EXCEEDED/i.test(limit)
         ? "Wait for the quota to reset or switch model."
         : "agy already retried; wait for the quota to reset or switch model.";
-      out.error(new AgyAcpError("rate_limited", `agy reported ${detail} ${hint}`));
+      out.error(toStreamError(new AgyAcpError("rate_limited", `agy reported ${detail} ${hint}`), this.deps.now?.()));
       return { kind: "ended" };
     }
     live.recordContextUsed(turn.contextUsed);

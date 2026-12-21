@@ -3,10 +3,11 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgyProbe, ExecFn } from "../../src/acp/binary";
 import { AGY_ACP_PROVIDER_ID, FORK_HEADER, MIN_AGY_VERSION } from "../../src/acp/constants";
+import { AgyAcpError } from "../../src/acp/errors";
 import { AgyAcpLanguageModel } from "../../src/acp/language-model";
 import { registerAgyAcpProvider, type AgyAcpRegistration } from "../../src/acp/register";
 import { AGY_ACP_AUTH_METHODS } from "../../src/acp/register-auth";
@@ -1156,7 +1157,11 @@ describe("registerAgyAcpProvider: status", () => {
     const { ctx, rec } = fakeCtx();
     const reg = await register(ctx, { probe: async () => ready(agy.path), env: agy.env });
     const parts = await collect((await (await languageModel(rec)).doStream(turn())).stream);
-    expect((parts.find((p) => p.type === "error") as any).error.code).toBe("auth_required");
+    const err = (parts.find((p) => p.type === "error") as any).error;
+    expect(APICallError.isInstance(err)).toBe(true);
+    expect(err.statusCode).toBe(401);
+    expect(err.cause).toBeInstanceOf(AgyAcpError);
+    expect((err.cause as AgyAcpError).code).toBe("auth_required");
     expect(reg.status()).toMatchObject({ status: "needs_auth", message: expect.stringMatching(/Sign in/) });
     await vi.waitFor(() => expect(rec.statusCalls).toHaveLength(1));
     expect(rec.statusCalls.at(-1)).toMatchObject({
