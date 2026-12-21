@@ -940,6 +940,71 @@ describe("AgyProcessPoolRegistry", () => {
     expect(warm.disposed).toBe(1);
   });
 
+  it("detach(true) after prior detach while owners > 0 does not steal another owner's handover", async () => {
+    vi.useFakeTimers();
+    // Case A: h1.detach(true) -> h2.detach(false) -> repeat h1.detach(true)
+    const regA = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+    const a1 = regA.attach();
+    const a2 = regA.attach();
+    const warmA = await a1.pool.acquire("s1", "fp", async () => entry("warmA"));
+
+    await a1.detach(true);
+    await a2.detach(false);
+    await a1.detach(true);
+    expect(warmA.disposed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(warmA.disposed).toBe(1);
+
+    // Case B: h1.detach(false) -> h2.detach(false) -> h1.detach(true)
+    const regB = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+    const b1 = regB.attach();
+    const b2 = regB.attach();
+    const warmB = await b1.pool.acquire("s1", "fp", async () => entry("warmB"));
+
+    await b1.detach(false);
+    await b2.detach(false);
+    await b1.detach(true);
+    expect(warmB.disposed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(warmB.disposed).toBe(1);
+  });
+
+  it("disposes newly acquired sessions when attach and detach(true) occur during an in-flight disposeAll", async () => {
+    const registry = new AgyProcessPoolRegistry<PoolEntry>(1_000);
+    let resolveS1!: () => void;
+    let s1Disposed = 0;
+    const s1: PoolEntry = {
+      dispose: () =>
+        new Promise<void>((resolve) => {
+          s1Disposed++;
+          resolveS1 = resolve;
+        }),
+    };
+    let s2Disposed = 0;
+    const s2: PoolEntry = {
+      dispose: async () => {
+        s2Disposed++;
+      },
+    };
+
+    const h1 = registry.attach();
+    await h1.pool.acquire("s1", "fp", async () => s1);
+    const d1 = h1.detach(true);
+    await vi.waitFor(() => expect(s1Disposed).toBe(1));
+
+    // While s1's dispose is still in flight, a new owner attaches, acquires s2, and detaches immediately.
+    const h2 = registry.attach();
+    await h2.pool.acquire("s2", "fp", async () => s2);
+    const d2 = h2.detach(true);
+    await vi.waitFor(() => expect(s2Disposed).toBe(1));
+    expect(h2.pool.get("s2")).toBeUndefined();
+
+    resolveS1();
+    await Promise.all([d1, d2]);
+    expect(s1Disposed).toBe(1);
+    expect(s2Disposed).toBe(1);
+  });
+
   it("swallows pool.disposeAll rejection when handover timer fires", async () => {
     vi.useFakeTimers();
     const unhandled: unknown[] = [];
