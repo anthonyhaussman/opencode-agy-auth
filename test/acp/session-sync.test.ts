@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { describe, expect, it } from "vitest";
-import { MAX_PROMPT_BYTES } from "../../src/acp/constants";
+import { AGY_ACP_PROVIDER_ID, MAX_PROMPT_BYTES } from "../../src/acp/constants";
 import {
   SessionStore,
   canResumeSession,
@@ -487,6 +487,83 @@ describe("decideSync", () => {
       { type: "text", text: "[file omitted: data.csv]" },
       { type: "text", text: "[file omitted: attachment]" },
     ]);
+  });
+
+  it("sets isError true on text tool output when providerOptions flags toolError", () => {
+    const hist = [user("a")];
+    const flagged = (id: string, output: any, flags: Record<string, unknown>): LanguageModelV3Message => ({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: id,
+          toolName: "shell",
+          output,
+          providerOptions: { [AGY_ACP_PROVIDER_ID]: flags },
+        } as any,
+      ],
+    });
+    const d = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        flagged("c1", { type: "text", value: "permission denied" }, { toolError: true, toolAborted: false }),
+        flagged("c2", { type: "json", value: { err: 1 } }, { toolError: true, toolAborted: false }),
+        flagged("c3", { type: "content", value: [{ type: "text", text: "oops" }] }, { toolError: true }),
+        flagged("c4", { type: "text", value: "fine" }, { toolError: false, toolAborted: false }),
+      ],
+      "fp",
+    );
+    expect(d).toEqual({
+      kind: "continue",
+      blocks: [],
+      toolResults: [
+        { toolCallId: "c1", outcome: { text: "permission denied", isError: true } },
+        { toolCallId: "c2", outcome: { text: '{"err":1}', isError: true } },
+        { toolCallId: "c3", outcome: { text: "oops", isError: true } },
+        { toolCallId: "c4", outcome: { text: "fine", isError: false } },
+      ],
+    });
+  });
+
+  it("marks continue decision aborted with abortedBlocks when providerOptions flags toolAborted", () => {
+    const hist = [user("a")];
+    const abortedTool: LanguageModelV3Message = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "c1",
+          toolName: "shell",
+          output: { type: "text", value: "Tool execution aborted" },
+          providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
+        } as any,
+      ],
+    };
+
+    const abortedOnly = decideSync(rec(hist), [...hist, abortedTool], "fp");
+    expect(abortedOnly.kind).toBe("continue");
+    if (abortedOnly.kind !== "continue") throw new Error("expected continue");
+    expect(abortedOnly.aborted).toBe(true);
+    expect(abortedOnly.blocks).toEqual([]);
+    expect(abortedOnly.toolResults).toEqual([
+      { toolCallId: "c1", outcome: { text: "Tool execution aborted", isError: true } },
+    ]);
+    expect(abortedOnly.abortedBlocks).toHaveLength(1);
+    const onlyBlock = abortedOnly.abortedBlocks![0] as { type: string; text: string };
+    expect(onlyBlock.type).toBe("text");
+    expect(onlyBlock.text).toContain("<conversation-checkpoint>");
+    expect(onlyBlock.text).toContain("Tool execution aborted");
+
+    const abortedWithUser = decideSync(rec(hist), [...hist, abortedTool, user("try another way")], "fp");
+    expect(abortedWithUser.kind).toBe("continue");
+    if (abortedWithUser.kind !== "continue") throw new Error("expected continue");
+    expect(abortedWithUser.aborted).toBe(true);
+    expect(abortedWithUser.blocks).toEqual([{ type: "text", text: "try another way" }]);
+    expect(abortedWithUser.abortedBlocks).toHaveLength(2);
+    expect((abortedWithUser.abortedBlocks![0] as any).text).toContain("<conversation-checkpoint>");
+    expect((abortedWithUser.abortedBlocks![0] as any).text).toContain("Tool execution aborted");
+    expect(abortedWithUser.abortedBlocks![1]).toEqual({ type: "text", text: "try another way" });
   });
 });
 

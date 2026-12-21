@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
+import { AGY_ACP_PROVIDER_ID, MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import { toolSignature } from "./tool-signature";
 import type { AcpContentBlock } from "./process";
@@ -209,12 +209,27 @@ function userBlocks(m: LanguageModelV3Message): AcpContentBlock[] {
   return out;
 }
 
-function toOutcome(output: any): ToolOutcome {
+interface ToolResultFlags {
+  toolError?: unknown;
+  toolAborted?: unknown;
+}
+
+function toolResultFlags(part: Part): { failed: boolean; aborted: boolean } {
+  const opts = part.providerOptions;
+  const raw = opts && typeof opts === "object" ? (opts as Record<string, unknown>)[AGY_ACP_PROVIDER_ID] : undefined;
+  const flags = raw && typeof raw === "object" ? (raw as ToolResultFlags) : undefined;
+  return {
+    failed: flags?.toolError === true,
+    aborted: flags?.toolAborted === true,
+  };
+}
+
+function toOutcome(output: any, failed = false): ToolOutcome {
   switch (output.type) {
     case "text":
-      return { text: output.value, isError: false };
+      return { text: output.value, isError: failed };
     case "json":
-      return { text: JSON.stringify(output.value), isError: false };
+      return { text: JSON.stringify(output.value), isError: failed };
     case "error-text":
       return { text: output.value, isError: true };
     case "error-json":
@@ -222,12 +237,12 @@ function toOutcome(output: any): ToolOutcome {
     case "execution-denied":
       return { text: output.reason ?? "Execution denied", isError: true };
     default:
-      return contentOutcome(output.value as Part[]);
+      return contentOutcome(output.value as Part[], failed);
   }
 }
 
 /** Keeps inline images for agy; other attachments become short text notes. */
-function contentOutcome(parts: Part[]): ToolOutcome {
+function contentOutcome(parts: Part[], failed = false): ToolOutcome {
   const lines: string[] = [];
   const images: ToolImage[] = [];
   for (const p of parts) {
@@ -239,7 +254,7 @@ function contentOutcome(parts: Part[]): ToolOutcome {
     else if (p.type === "image-url") lines.push(`[image url: ${p.url}]`);
     else lines.push(`[${p.type}]`);
   }
-  return { text: lines.join("\n"), isError: false, ...(images.length ? { images } : {}) };
+  return { text: lines.join("\n"), isError: failed, ...(images.length ? { images } : {}) };
 }
 
 const CHECKPOINT_OPEN = "<conversation-checkpoint>\n";
@@ -449,6 +464,8 @@ export type SyncDecision =
       kind: "continue";
       blocks: AcpContentBlock[];
       toolResults: Array<{ toolCallId: string; outcome: ToolOutcome }>;
+      aborted?: boolean;
+      abortedBlocks?: AcpContentBlock[];
     };
 
 export function trailingUserStartIndex(prompt: LanguageModelV3Prompt): number | undefined {
@@ -486,15 +503,18 @@ function historyBlocks(msgs: LanguageModelV3Message[], maxBytes: number = MAX_PR
 
 function toolResultsOf(msgs: LanguageModelV3Message[]) {
   const results: Array<{ toolCallId: string; outcome: ToolOutcome }> = [];
+  let aborted = false;
   for (const m of msgs) {
     if (m.role !== "tool") continue;
     for (const p of m.content as Part[]) {
       if (p.type === "tool-result") {
-        results.push({ toolCallId: p.toolCallId, outcome: toOutcome(p.output) });
+        const flags = toolResultFlags(p);
+        if (flags.aborted) aborted = true;
+        results.push({ toolCallId: p.toolCallId, outcome: toOutcome(p.output, flags.failed) });
       }
     }
   }
-  return results;
+  return { results, aborted };
 }
 
 export function canResumeSession(
@@ -562,13 +582,21 @@ export function decideSync(
   if (toolEnd > 0) {
     const rest = tail.slice(toolEnd);
     if (rest.length === 0) {
-      return { kind: "continue", blocks: [], toolResults: toolResultsOf(tail) };
+      const { results, aborted } = toolResultsOf(tail);
+      return {
+        kind: "continue",
+        blocks: [],
+        toolResults: results,
+        ...(aborted ? { aborted: true, abortedBlocks: historyBlocks(tail, maxBytes) } : {}),
+      };
     }
     if (rest.every((m) => m.role === "user")) {
+      const { results, aborted } = toolResultsOf(tail.slice(0, toolEnd));
       return {
         kind: "continue",
         blocks: rest.flatMap(userBlocks),
-        toolResults: toolResultsOf(tail.slice(0, toolEnd)),
+        toolResults: results,
+        ...(aborted ? { aborted: true, abortedBlocks: historyBlocks(tail, maxBytes) } : {}),
       };
     }
   }

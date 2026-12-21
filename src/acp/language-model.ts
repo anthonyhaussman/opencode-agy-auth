@@ -396,11 +396,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
       const previous = live.turn;
+      const abortedContinue = decision.kind === "continue" && decision.aborted === true;
       const hasPendingTools =
         decision.kind === "continue" && decision.toolResults.some((r) => live.pending.has(r.toolCallId));
       if (
         previous &&
         (decision.kind !== "continue" ||
+          abortedContinue ||
           (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
       ) {
         previous.detachAbort?.();
@@ -427,8 +429,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         await live.openSession();
       }
       if (!live.turn && !(await this.ensureModelBounded(live, o.abortSignal, out))) return;
-      if (decision.kind === "continue") this.resolveToolResults(live, decision);
-      await this.step(o, live, decision.blocks, out);
+      const cancelledAbortedTurn = Boolean(previous && abortedContinue);
+      if (decision.kind === "continue" && !cancelledAbortedTurn) this.resolveToolResults(live, decision);
+      const stepBlocks =
+        cancelledAbortedTurn && decision.kind === "continue"
+          ? (decision.abortedBlocks ?? decision.blocks)
+          : decision.blocks;
+      await this.step(o, live, stepBlocks, out);
       return;
     }
   }
