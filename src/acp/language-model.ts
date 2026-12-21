@@ -359,9 +359,18 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           !decision.aborted &&
           decision.toolResults.some((r) => parked.pending.has(r.toolCallId))
         ) {
-          parked.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
-          this.resolveToolResults(parked, decision);
-          await this.step(o, parked, decision.blocks, out);
+          if (o.abortSignal?.aborted) {
+            out.error(o.abortSignal.reason);
+            return;
+          }
+          parked.busy = true;
+          try {
+            parked.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
+            this.resolveToolResults(parked, decision);
+            await this.step(o, parked, decision.blocks, out);
+          } finally {
+            parked.busy = false;
+          }
           return;
         }
       }
@@ -411,60 +420,65 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         return;
       }
       const live = acquired.value;
-      if (!created) live.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
-      const forkedParent = created && live.forked ? forkParent : undefined;
-      // A new process holds no history unless it resumed or forked an agy session: replay everything
-      // (unless the config changed, which decideSync reports).
-      // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
-      // (live.pending is empty), so recover via catch-up from `deliveredCount` onward.
-      const syncRecord = forkedParent ? forkedParent : live.needsFreshSync ? undefined : record;
-      const decision = decideSync(syncRecord, o.prompt, fingerprint, undefined, {
-        recoverPendingTurn: live.needsPendingTurnRecovery,
-      });
-      if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
+      live.busy = true;
+      try {
+        if (!created) live.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
+        const forkedParent = created && live.forked ? forkParent : undefined;
+        // A new process holds no history unless it resumed or forked an agy session: replay everything
+        // (unless the config changed, which decideSync reports).
+        // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
+        // (live.pending is empty), so recover via catch-up from `deliveredCount` onward.
+        const syncRecord = forkedParent ? forkedParent : live.needsFreshSync ? undefined : record;
+        const decision = decideSync(syncRecord, o.prompt, fingerprint, undefined, {
+          recoverPendingTurn: live.needsPendingTurnRecovery,
+        });
+        if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
-      const previous = live.turn;
-      const abortedContinue = decision.kind === "continue" && decision.aborted === true;
-      const hasPendingTools =
-        decision.kind === "continue" && decision.toolResults.some((r) => live.pending.has(r.toolCallId));
-      if (
-        previous &&
-        (decision.kind !== "continue" ||
-          abortedContinue ||
-          (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
-      ) {
-        previous.detachAbort?.();
-        live.cancelTurn();
-        const settled = await waitBounded(previous.done, o.abortSignal, deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS);
-        if (settled.kind === "aborted") {
-          out.error(o.abortSignal!.reason);
-          return;
+        const previous = live.turn;
+        const abortedContinue = decision.kind === "continue" && decision.aborted === true;
+        const hasPendingTools =
+          decision.kind === "continue" && decision.toolResults.some((r) => live.pending.has(r.toolCallId));
+        if (
+          previous &&
+          (decision.kind !== "continue" ||
+            abortedContinue ||
+            (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
+        ) {
+          previous.detachAbort?.();
+          live.cancelTurn();
+          const settled = await waitBounded(previous.done, o.abortSignal, deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS);
+          if (settled.kind === "aborted") {
+            out.error(o.abortSignal!.reason);
+            return;
+          }
+          if (settled.kind === "timeout") {
+            // agy ignored session/cancel: drop the process; the next acquire respawns and replays history.
+            deps.log("warn", "agy-acp: cancelled agy turn did not settle in time; restarting agy");
+            // The killed turn may have left partial state: do not resume it.
+            await this.markInterrupted(live);
+            if (deps.pool.get(key) === live) await deps.pool.release(key);
+            else await live.dispose();
+            continue;
+          }
+          await previous.interruptWrite;
+          live.turn = undefined;
         }
-        if (settled.kind === "timeout") {
-          // agy ignored session/cancel: drop the process; the next acquire respawns and replays history.
-          deps.log("warn", "agy-acp: cancelled agy turn did not settle in time; restarting agy");
-          // The killed turn may have left partial state: do not resume it.
-          await this.markInterrupted(live);
-          if (deps.pool.get(key) === live) await deps.pool.release(key);
-          else await live.dispose();
-          continue;
+        if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
+          live.config.session.modelId = this.modelId;
+          await live.openSession();
         }
-        await previous.interruptWrite;
-        live.turn = undefined;
+        if (!live.turn && !(await this.ensureModelBounded(live, o.abortSignal, out))) return;
+        const cancelledAbortedTurn = Boolean(previous && abortedContinue);
+        if (decision.kind === "continue" && !cancelledAbortedTurn) this.resolveToolResults(live, decision);
+        const stepBlocks =
+          cancelledAbortedTurn && decision.kind === "continue"
+            ? (decision.abortedBlocks ?? decision.blocks)
+            : decision.blocks;
+        await this.step(o, live, stepBlocks, out);
+        return;
+      } finally {
+        live.busy = false;
       }
-      if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
-        live.config.session.modelId = this.modelId;
-        await live.openSession();
-      }
-      if (!live.turn && !(await this.ensureModelBounded(live, o.abortSignal, out))) return;
-      const cancelledAbortedTurn = Boolean(previous && abortedContinue);
-      if (decision.kind === "continue" && !cancelledAbortedTurn) this.resolveToolResults(live, decision);
-      const stepBlocks =
-        cancelledAbortedTurn && decision.kind === "continue"
-          ? (decision.abortedBlocks ?? decision.blocks)
-          : decision.blocks;
-      await this.step(o, live, stepBlocks, out);
-      return;
     }
   }
 

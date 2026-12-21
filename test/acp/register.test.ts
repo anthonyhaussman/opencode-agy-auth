@@ -13,6 +13,7 @@ import { AGY_ACP_AUTH_METHODS } from "../../src/acp/register-auth";
 import { placeholderPackage } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool } from "../../src/acp/process";
+import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -1290,13 +1291,20 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     const modelRequestHandle = makeHandle("model.request");
     const retryHandle = makeHandle("retry");
     const contextHandle = makeHandle("context");
+    const idleHandle = makeHandle("experimental.idle");
 
     const { ctx } = fakeCtx();
     ctx.catalog.transform = vi.fn(async () => catalogHandle);
     ctx.integration.transform = vi.fn(async () => integrationHandle);
     ctx.aisdk.hook = vi.fn(async () => sdkHandle);
     ctx.session.hook = vi.fn(async (name: string) =>
-      name === "model.request" ? modelRequestHandle : name === "retry" ? retryHandle : contextHandle,
+      name === "model.request"
+        ? modelRequestHandle
+        : name === "retry"
+          ? retryHandle
+          : name === "context"
+            ? contextHandle
+            : idleHandle,
     );
 
     const reg = await register(ctx, { pool });
@@ -1308,7 +1316,8 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(modelRequestHandle.dispose).toHaveBeenCalledTimes(1);
     expect(retryHandle.dispose).toHaveBeenCalledTimes(1);
     expect(contextHandle.dispose).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(["catalog", "integration", "sdk", "model.request", "retry", "context"]);
+    expect(idleHandle.dispose).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["catalog", "integration", "sdk", "model.request", "retry", "context", "experimental.idle"]);
     expect(disposeAll).toHaveBeenCalledTimes(1);
   });
 
@@ -1326,6 +1335,7 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     const modelRequestDispose = vi.fn();
     const retryDispose = vi.fn(async () => {});
     const contextDispose = vi.fn(async () => {});
+    const idleDispose = vi.fn(async () => {});
 
     const { ctx } = fakeCtx({ hooks: true });
     ctx.provider.transform = vi.fn(async () => ({ dispose: providerDispose }));
@@ -1333,7 +1343,14 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     ctx.integration.transform = vi.fn(async () => ({ dispose: integrationDispose }));
     ctx.aisdk.hook = vi.fn(async () => ({ dispose: sdkDispose }));
     ctx.session.hook = vi.fn(async (name: string) => ({
-      dispose: name === "model.request" ? modelRequestDispose : name === "retry" ? retryDispose : contextDispose,
+      dispose:
+        name === "model.request"
+          ? modelRequestDispose
+          : name === "retry"
+            ? retryDispose
+            : name === "context"
+              ? contextDispose
+              : idleDispose,
     }));
 
     const reg = await register(ctx, { pool });
@@ -1346,6 +1363,7 @@ describe("registerAgyAcpProvider: lifecycle", () => {
     expect(modelRequestDispose).toHaveBeenCalledTimes(1);
     expect(retryDispose).toHaveBeenCalledTimes(1);
     expect(contextDispose).toHaveBeenCalledTimes(1);
+    expect(idleDispose).toHaveBeenCalledTimes(1);
     expect(disposeAll).toHaveBeenCalledTimes(1);
   });
 
@@ -1630,6 +1648,9 @@ describe("registerAgyAcpProvider: events and per-session cwd", () => {
     expect(events.opts?.types).toEqual([
       "session.deleted",
       "session.moved",
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
       "credential.switched",
       "credential.updated",
       "location.shutdown",
@@ -2146,5 +2167,321 @@ describe("registerAgyAcpProvider: events and per-session cwd", () => {
       await handler(probeEv);
       expect(probeEv.headers[FORK_HEADER]).toBeUndefined();
     });
+  });
+});
+
+describe("registerAgyAcpProvider: idle subagents and orphaned turns", () => {
+  it("retires subagent process on experimental.idle when background is empty while keeping stored session record", async () => {
+    const { ctx, rec } = fakeCtx();
+    ctx.session.get = vi.fn(async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "ses-sub" ? { location: { directory: dir }, parentID: "ses-parent" } : undefined,
+    );
+
+    const pool = new AgyProcessPool<any>();
+    const entryDispose = vi.fn(async () => {});
+    await pool.acquire("ses-sub", "fp-1", async () => ({
+      busy: false,
+      turn: undefined,
+      dispose: entryDispose,
+    }));
+    const store = new SessionStore(path.join(dir, "sessions-idle.json"));
+    await store.set("ses-sub", {
+      agySessionId: "agy-sub",
+      fingerprint: "fp-1",
+      messageHashes: ["h1"],
+      interrupted: false,
+      updatedAt: Date.now(),
+    });
+
+    await register(ctx, { pool, store });
+    const entry = rec.sessionHooks.find((h) => h.name === "experimental.idle");
+    expect(entry).toBeDefined();
+    expect(entry?.opts).toBeUndefined();
+
+    await entry!.handler({ sessionID: "ses-sub", background: [] });
+
+    expect(entryDispose).toHaveBeenCalledTimes(1);
+    expect(pool.get("ses-sub")).toBeUndefined();
+    expect(await store.get("ses-sub")).toMatchObject({ agySessionId: "agy-sub", interrupted: false });
+  });
+
+  it("does not retire process on experimental.idle when background is non-empty or session has no parentID", async () => {
+    const { ctx, rec } = fakeCtx();
+    const sessionGet = vi.fn(async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "ses-sub"
+        ? { location: { directory: dir }, parentID: "ses-parent" }
+        : sessionID === "ses-err"
+          ? Promise.reject(new Error("lookup failed"))
+          : { location: { directory: dir } },
+    );
+    ctx.session.get = sessionGet;
+
+    const pool = new AgyProcessPool<any>();
+    const subDispose = vi.fn(async () => {});
+    const rootDispose = vi.fn(async () => {});
+    const busyDispose = vi.fn(async () => {});
+    const parkedDispose = vi.fn(async () => {});
+    const errDispose = vi.fn(async () => {});
+    await pool.acquire("ses-sub", "fp-1", async () => ({ busy: false, turn: undefined, dispose: subDispose }));
+    await pool.acquire("ses-root", "fp-1", async () => ({ busy: false, turn: undefined, dispose: rootDispose }));
+    await pool.acquire("ses-busy", "fp-1", async () => ({ busy: true, turn: undefined, dispose: busyDispose }));
+    await pool.acquire("ses-parked", "fp-1", async () => ({ busy: false, turn: { done: Promise.resolve() }, dispose: parkedDispose }));
+    await pool.acquire("ses-err", "fp-1", async () => ({ busy: false, turn: undefined, dispose: errDispose }));
+
+    await register(ctx, { pool });
+    const handler = rec.hook("experimental.idle");
+
+    // Non-empty background -> fast-return without querying session.get.
+    await handler({ sessionID: "ses-sub", background: [{ id: "task-1" }] });
+    expect(subDispose).not.toHaveBeenCalled();
+    expect(pool.get("ses-sub")).toBeDefined();
+    expect(sessionGet).not.toHaveBeenCalled();
+
+    // Unknown session, busy session, or parked-turn session -> fast-return without querying session.get.
+    await handler({ sessionID: "ses-missing", background: [] });
+    await handler({ sessionID: "ses-busy", background: [] });
+    await handler({ sessionID: "ses-parked", background: [] });
+    await handler(undefined);
+    expect(busyDispose).not.toHaveBeenCalled();
+    expect(parkedDispose).not.toHaveBeenCalled();
+    expect(sessionGet).not.toHaveBeenCalled();
+
+    // Session without parentID -> must NOT retire.
+    await handler({ sessionID: "ses-root", background: [] });
+    expect(sessionGet).toHaveBeenCalledWith({ sessionID: "ses-root" });
+    expect(rootDispose).not.toHaveBeenCalled();
+    expect(pool.get("ses-root")).toBeDefined();
+
+    // Failing session.get -> does not throw or retire.
+    await expect(handler({ sessionID: "ses-err", background: [] })).resolves.toBeUndefined();
+    expect(errDispose).not.toHaveBeenCalled();
+    expect(pool.get("ses-err")).toBeDefined();
+  });
+
+  it("re-checks busy/turn under session lock on experimental.idle before retiring", async () => {
+    const { ctx, rec } = fakeCtx();
+    let resolveGet!: (v: any) => void;
+    ctx.session.get = vi.fn(() => new Promise((r) => (resolveGet = r)));
+
+    const pool = new AgyProcessPool<any>();
+    const entryDispose = vi.fn(async () => {});
+    const live = { busy: false, turn: undefined as any, dispose: entryDispose };
+    await pool.acquire("ses-race", "fp-1", async () => live);
+
+    await register(ctx, { pool });
+    const handler = rec.hook("experimental.idle");
+
+    const idlePromise = handler({ sessionID: "ses-race", background: [] });
+    await vi.waitFor(() => expect(ctx.session.get).toHaveBeenCalledTimes(1));
+
+    // Acquire the session lock as if a new doStream started while session.get was in flight.
+    const release = (await lockSession(pool, "ses-race", undefined))!;
+    live.busy = true;
+    resolveGet({ parentID: "ses-parent" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(entryDispose).not.toHaveBeenCalled();
+
+    // Turn finishes parked waiting on a tool call, then releases lock.
+    live.busy = false;
+    live.turn = { done: Promise.resolve() };
+    release();
+    await idlePromise;
+
+    expect(entryDispose).not.toHaveBeenCalled();
+    expect(pool.get("ses-race")).toBe(live);
+  });
+
+  it("cancels orphaned parked turn on session.execution.failed and session.execution.interrupted when session is not actively driven", async () => {
+    for (const eventType of [
+      "session.execution.failed",
+      "session.execution.interrupted",
+      "session.execution.succeeded",
+    ] as const) {
+      const events = createEventStream();
+      const { ctx } = fakeCtx();
+      ctx.event = { subscribe: events.subscribe };
+
+      const pool = new AgyProcessPool<any>();
+      const store = new SessionStore(path.join(dir, `sessions-${eventType}.json`));
+      const record = {
+        agySessionId: "agy-1",
+        fingerprint: "fp-1",
+        messageHashes: ["h1"],
+        interrupted: false,
+        pendingTurn: true,
+        deliveredCount: 1,
+        updatedAt: Date.now(),
+      };
+      await store.set("ses-1", record);
+
+      let resolveDone!: () => void;
+      const done = new Promise<void>((r) => (resolveDone = r));
+      const detachAbort = vi.fn();
+      const cancelTurn = vi.fn(() => resolveDone());
+      const entryDispose = vi.fn(async () => {});
+      const live: any = {
+        busy: false,
+        turn: { done, detachAbort },
+        record,
+        cancelTurn,
+        dispose: entryDispose,
+      };
+      await pool.acquire("ses-1", "fp-1", async () => live);
+
+      const reg = await register(ctx, { pool, store });
+      events.push({ type: eventType, data: { sessionID: "ses-1" } });
+
+      await vi.waitFor(() => expect(cancelTurn).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(live.turn).toBeUndefined());
+      expect(detachAbort).toHaveBeenCalledTimes(1);
+      // Warm process stays pooled when cancel settles cleanly.
+      expect(pool.get("ses-1")).toBe(live);
+      expect(entryDispose).not.toHaveBeenCalled();
+
+      const saved = await store.get("ses-1");
+      expect(saved).toMatchObject({ agySessionId: "agy-1", interrupted: true });
+      expect(saved?.pendingTurn).toBeUndefined();
+      expect(saved?.deliveredCount).toBeUndefined();
+      expect(live.record).toMatchObject({ agySessionId: "agy-1", interrupted: true });
+      await reg.dispose();
+    }
+  });
+
+  it("releases pool and marks store interrupted when orphaned parked turn cancel times out", async () => {
+    const events = createEventStream();
+    const log = vi.fn();
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+
+    const pool = new AgyProcessPool<any>();
+    const store = new SessionStore(path.join(dir, "sessions-orphan-timeout.json"));
+    const record = {
+      agySessionId: "agy-stuck",
+      fingerprint: "fp-1",
+      messageHashes: ["h1"],
+      interrupted: false,
+      pendingTurn: true,
+      deliveredCount: 1,
+      updatedAt: Date.now(),
+    };
+    await store.set("ses-stuck", record);
+
+    const cancelTurn = vi.fn();
+    const entryDispose = vi.fn(async () => {});
+    const live: any = {
+      busy: false,
+      turn: { done: new Promise<void>(() => {}) },
+      record,
+      cancelTurn,
+      dispose: entryDispose,
+    };
+    await pool.acquire("ses-stuck", "fp-1", async () => live);
+
+    await register(ctx, { pool, store, log, cancelSettleTimeoutMs: 30 });
+    events.push({ type: "session.execution.failed", data: { sessionID: "ses-stuck" } });
+
+    await vi.waitFor(() => expect(entryDispose).toHaveBeenCalledTimes(1));
+    expect(cancelTurn).toHaveBeenCalledTimes(1);
+    expect(pool.get("ses-stuck")).toBeUndefined();
+    expect(log).toHaveBeenCalledWith("warn", expect.stringMatching(/did not settle in time/i));
+    const saved = await store.get("ses-stuck");
+    expect(saved).toMatchObject({ agySessionId: "agy-stuck", interrupted: true });
+    expect(saved?.pendingTurn).toBeUndefined();
+  });
+
+  it("ignores session.execution.* while a turn is actively streaming (busy)", async () => {
+    const events = createEventStream();
+    const { ctx } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+
+    const pool = new AgyProcessPool<any>();
+    const cancelTurn = vi.fn();
+    const entryDispose = vi.fn(async () => {});
+    const activeTurn = { done: new Promise<void>(() => {}) };
+    const live: any = {
+      busy: true,
+      turn: activeTurn,
+      cancelTurn,
+      dispose: entryDispose,
+    };
+    await pool.acquire("ses-busy", "fp-1", async () => live);
+
+    await register(ctx, { pool });
+    events.push({ type: "session.execution.failed", data: { sessionID: "ses-busy" } });
+    events.push({ type: "session.execution.interrupted", data: { sessionID: "ses-busy" } });
+    events.push({ type: "session.execution.succeeded", data: { sessionID: "ses-busy" } });
+    // Flush event queue by waiting for a subsequent session.deleted on another session.
+    const releaseSpy = vi.spyOn(pool, "release");
+    events.push({ type: "session.deleted", data: { sessionID: "ses-other" } });
+    await vi.waitFor(() => expect(releaseSpy).toHaveBeenCalledWith("ses-other"));
+
+    expect(cancelTurn).not.toHaveBeenCalled();
+    expect(entryDispose).not.toHaveBeenCalled();
+    expect(live.turn).toBe(activeTurn);
+    expect(pool.get("ses-busy")).toBe(live);
+  });
+
+  it("cancels a real parked agy turn end-to-end on session.execution.interrupted", async () => {
+    const agy = launcher([
+      INIT,
+      { expect: "authenticate", reply: {} },
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a.txt" }, toolCallId: "t1" },
+        reply: { stopReason: "cancelled" },
+      },
+    ]);
+    const events = createEventStream();
+    const { ctx, rec } = fakeCtx();
+    ctx.event = { subscribe: events.subscribe };
+    const pool = new AgyProcessPool<any>();
+    const store = new SessionStore(path.join(dir, "sessions-e2e-orphan.json"));
+    await register(ctx, { probe: async () => ready(agy.path), env: agy.env, pool, store });
+
+    const model = await languageModel(rec);
+    const parts = await collect(
+      (
+        await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "read a.txt" }] }],
+          headers: { "x-opencode-session-id": "ses-e2e" },
+          tools: [
+            {
+              type: "function",
+              name: "read",
+              description: "Read a file",
+              inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+            },
+          ],
+        } as unknown as LanguageModelV3CallOptions)
+      ).stream,
+    );
+    expect(parts.find((p) => p.type === "finish")).toMatchObject({ finishReason: { unified: "tool-calls" } });
+    const live = pool.get("ses-e2e");
+    expect(live).toBeDefined();
+    expect(live.busy).toBe(false);
+    expect(live.turn).toBeDefined();
+
+    events.push({ type: "session.execution.interrupted", data: { sessionID: "ses-e2e" } });
+
+    await vi.waitFor(() => expect(live.turn).toBeUndefined());
+    expect(pool.get("ses-e2e")).toBe(live);
+    expect(agy.entries().some((e) => e.kind === "recv" && e.message.method === "session/cancel")).toBe(true);
+    const saved = await store.get("ses-e2e");
+    expect(saved).toMatchObject({ interrupted: true });
+    expect(saved?.pendingTurn).toBeUndefined();
+  });
+
+  it("tolerates hosts that reject experimental.idle hook registration", async () => {
+    const log = vi.fn();
+    const { ctx } = fakeCtx();
+    const origHook = ctx.session.hook;
+    ctx.session.hook = vi.fn(async (name: string, handler: any, opts?: any) => {
+      if (name === "experimental.idle") throw new Error("unknown hook");
+      return origHook(name, handler, opts);
+    });
+    const reg = await register(ctx, { log });
+    expect(reg.status().status).toBe("ready");
+    expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("experimental.idle hook unavailable: unknown hook"));
   });
 });

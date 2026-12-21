@@ -5,6 +5,7 @@ import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
 import {
   AGY_ACP_PROVIDER_ID,
   AGY_TOOL_TIMEOUT_ENV,
+  CANCEL_SETTLE_TIMEOUT_MS,
   FORK_HEADER,
   KIND_HEADER,
   MODELS_STARTUP_WAIT_MS,
@@ -24,7 +25,8 @@ import {
   type AgyAcpStatus,
 } from "./register-auth";
 import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
-import { SessionStore } from "./session-sync";
+import { lockSession, waitBounded } from "./session-lock";
+import { SessionStore, type SessionRecord } from "./session-sync";
 
 export type { AgyAcpStatus } from "./register-auth";
 
@@ -67,6 +69,9 @@ function isOwnLocation(
 const EVENT_TYPES = [
   "session.deleted",
   "session.moved",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
   "credential.switched",
   "credential.updated",
   "location.shutdown",
@@ -126,6 +131,7 @@ export async function registerAgyAcpProvider(
   let installing: Promise<void> | undefined;
   // After dispose, late results (probe, discovery, or session/new) never touch status or the catalog.
   let disposed = false;
+  const disposeAc = new AbortController();
   const installers = new Map<string, () => Promise<void>>();
   const sessionCwds = new Map<string, string>();
   const sessionForks = new Map<string, string | null>();
@@ -328,6 +334,60 @@ export async function registerAgyAcpProvider(
     cwdEpoch++;
   };
 
+  const markOrphanInterrupted = async (sessionID: string, live: LiveSession): Promise<void> => {
+    const prev = live.record;
+    if (!prev) return;
+    const { pendingTurn: _p, deliveredCount: _d, submittedHashes: _s, ...rest } = prev;
+    const next: SessionRecord = {
+      ...rest,
+      interrupted: true,
+      updatedAt: Date.now(),
+    };
+    live.record = next;
+    try {
+      await deps.store.set(sessionID, next);
+    } catch (error) {
+      log("warn", `agy-acp: could not save session state: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const cleanupOrphanedTurn = async (
+    sessionID: string,
+    targetLive: LiveSession,
+    targetTurn: NonNullable<LiveSession["turn"]>,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const release = await lockSession(deps.pool, sessionID, signal);
+    if (!release) return;
+    try {
+      if (disposed || signal.aborted) return;
+      const current = deps.pool.get(sessionID);
+      if (!current || current !== targetLive || current.turn !== targetTurn || current.busy) return;
+      targetTurn.detachAbort?.();
+      current.cancelTurn();
+      const settled = await waitBounded(
+        targetTurn.done,
+        signal,
+        deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS,
+      );
+      if (settled.kind === "aborted" || disposed) return;
+      if (settled.kind === "timeout") {
+        log("warn", "agy-acp: cancelled orphaned agy turn did not settle in time; releasing agy");
+        if (deps.pool.get(sessionID) === current) {
+          await markOrphanInterrupted(sessionID, current);
+          if (deps.pool.get(sessionID) === current) await deps.pool.release(sessionID);
+        }
+        return;
+      }
+      await targetTurn.interruptWrite;
+      if (disposed || deps.pool.get(sessionID) !== current) return;
+      current.turn = undefined;
+      await markOrphanInterrupted(sessionID, current);
+    } finally {
+      release();
+    }
+  };
+
   const handle: AgyAcpRegistration = {
     deps,
     ready: Promise.resolve(),
@@ -335,6 +395,7 @@ export async function registerAgyAcpProvider(
     status: () => status,
     dispose: () => {
       disposed = true;
+      disposeAc.abort();
       return (disposePromise ??= doDispose());
     },
   };
@@ -415,6 +476,38 @@ export async function registerAgyAcpProvider(
         { providerID: AGY_ACP_PROVIDER_ID },
       ),
     );
+
+    try {
+      track(
+        await ctx.session.hook("experimental.idle", async (ev) => {
+          if (!ev || disposed || typeof ev.sessionID !== "string" || ev.sessionID.length === 0) return;
+          if ((ev.background?.length ?? 0) > 0) return;
+          const live = deps.pool.get(ev.sessionID);
+          if (!live || live.busy || live.turn) return;
+          if (typeof ctx.session?.get !== "function") return;
+          let parentID: string | undefined;
+          try {
+            parentID = (await ctx.session.get({ sessionID: ev.sessionID }))?.parentID;
+          } catch {
+            return;
+          }
+          if (!parentID || disposed) return;
+          const release = await lockSession(deps.pool, ev.sessionID, disposeAc.signal);
+          if (!release) return;
+          try {
+            if (disposed) return;
+            const current = deps.pool.get(ev.sessionID);
+            if (current && !current.busy && !current.turn) {
+              await deps.pool.release(ev.sessionID);
+            }
+          } finally {
+            release();
+          }
+        }),
+      );
+    } catch (error) {
+      log("warn", `agy-acp: experimental.idle hook unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
   } catch (error) {
     await handle.dispose();
     throw error;
@@ -466,6 +559,25 @@ export async function registerAgyAcpProvider(
                   } finally {
                     await deps.store.delete(sessionID).catch(() => {});
                   }
+                }
+              } else if (
+                ev?.type === "session.execution.succeeded" ||
+                ev?.type === "session.execution.failed" ||
+                ev?.type === "session.execution.interrupted"
+              ) {
+                const sessionID = ev.data?.sessionID;
+                if (typeof sessionID === "string" && sessionID.length > 0) {
+                  const live = deps.pool.get(sessionID);
+                  if (!live?.turn || live.busy) continue;
+                  const targetTurn = live.turn;
+                  void cleanupOrphanedTurn(sessionID, live, targetTurn, ac.signal).catch((error) => {
+                    if (!disposed) {
+                      log(
+                        "warn",
+                        `agy-acp: event ${ev.type} failed: ${error instanceof Error ? error.message : String(error)}`,
+                      );
+                    }
+                  });
                 }
               } else if (ev?.type === "credential.switched" || ev?.type === "credential.updated") {
                 if (ev.data?.integrationID === AGY_ACP_PROVIDER_ID) {
