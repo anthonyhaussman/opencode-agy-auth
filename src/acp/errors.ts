@@ -1,3 +1,4 @@
+import { APICallError } from "@ai-sdk/provider";
 import { MIN_AGY_VERSION } from "./constants";
 import { JsonRpcError } from "./rpc";
 
@@ -107,4 +108,119 @@ export function classifyAgyError(e: unknown): { code: AgyErrorCode; message: str
 export function toAgyError(e: unknown): AgyAcpError {
   const { code, message } = classifyAgyError(e);
   return e instanceof AgyAcpError ? e : new AgyAcpError(code, message);
+}
+
+const ACP_ERROR_URL = "acp://agy";
+const HARD_QUOTA_RE = /usage limit reached|quota reached|quota[_ ]exceeded|NON_RETRYABLE_QUOTA_EXCEEDED/i;
+const CONTEXT_OVERFLOW_RE = /context|too long|token limit/i;
+const ISO_UTC_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/;
+const DURATION_UNIT = "(?:[Hh]ours?|[Hh]rs?|h|[Mm]inutes?|[Mm]ins?|m|[Ss]econds?|[Ss]ecs?|s)";
+const COMPOUND_DURATION_RE = new RegExp(
+  `(?<![\\w.-])\\d+\\s*${DURATION_UNIT}(?![A-Za-z])(?:(?:\\s*,\\s*|\\s+and\\s+|\\s*)\\d+\\s*${DURATION_UNIT}(?![A-Za-z]))*`,
+);
+const DURATION_PART_RE = new RegExp(`(\\d+)\\s*(${DURATION_UNIT})(?![A-Za-z])`, "g");
+const RETRY_AFTER_SECONDS_RE = /\bretry[- ]after\s*[:=]?\s*(\d+)\b/i;
+
+function formatResetLocal(targetMs: number, nowMs: number): string {
+  const target = new Date(targetMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  return sameDay
+    ? target.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", timeZoneName: "short" })
+    : target.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZoneName: "short",
+      });
+}
+
+function unitMs(unit: string): number {
+  const u = unit.toLowerCase();
+  if (u.startsWith("h")) return 3_600_000;
+  if (u.startsWith("m")) return 60_000;
+  return 1_000;
+}
+
+/** Extracts retry delay and optional local reset time from quota or rate-limit text. */
+export function parseRetryAfter(text: string, nowMs = Date.now()): { retryAfterMs?: number; resetLocal?: string } {
+  const iso = ISO_UTC_RE.exec(text);
+  if (iso) {
+    const targetMs = Date.parse(iso[1]!);
+    if (!Number.isNaN(targetMs)) {
+      return {
+        retryAfterMs: Math.max(0, targetMs - nowMs),
+        resetLocal: formatResetLocal(targetMs, nowMs),
+      };
+    }
+  }
+  const duration = COMPOUND_DURATION_RE.exec(text);
+  if (duration) {
+    let totalMs = 0;
+    for (const part of duration[0].matchAll(DURATION_PART_RE)) {
+      totalMs += Number(part[1]) * unitMs(part[2]!);
+    }
+    return { retryAfterMs: totalMs };
+  }
+  const bare = RETRY_AFTER_SECONDS_RE.exec(text);
+  if (bare) return { retryAfterMs: Number(bare[1]) * 1000 };
+  return {};
+}
+
+function apiCallSpec(
+  agyError: AgyAcpError,
+  nowMs: number,
+): { statusCode: number; bodyCode: string; message: string; responseHeaders?: Record<string, string> } | undefined {
+  switch (agyError.code) {
+    case "rate_limited": {
+      const bodyCode = HARD_QUOTA_RE.test(agyError.message) ? "quota_exceeded" : "rate_limit_exceeded";
+      const { retryAfterMs, resetLocal } = parseRetryAfter(agyError.message, nowMs);
+      const message =
+        resetLocal && !agyError.message.includes(resetLocal)
+          ? `${agyError.message} (resets ${resetLocal})`
+          : agyError.message;
+      const responseHeaders =
+        retryAfterMs !== undefined
+          ? { "retry-after": String(Math.max(0, Math.ceil(retryAfterMs / 1000))) }
+          : undefined;
+      return { statusCode: 429, bodyCode, message, responseHeaders };
+    }
+    case "auth_required":
+      return { statusCode: 401, bodyCode: "authentication_error", message: agyError.message };
+    case "tos_disabled":
+      return { statusCode: 403, bodyCode: "permission_denied", message: agyError.message };
+    case "invalid_prompt": {
+      const bodyCode = CONTEXT_OVERFLOW_RE.test(agyError.message) ? "context_length_exceeded" : "invalid_request_error";
+      return { statusCode: 400, bodyCode, message: agyError.message };
+    }
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Converts a failure into the Error emitted on an AI SDK `error` stream part.
+ * Wraps remote API failures in `APICallError` so OpenCode's provider-error
+ * classifier produces typed quota, rate-limit, auth, and prompt errors; keeps
+ * local failures as `AgyAcpError`.
+ */
+export function toStreamError(error: unknown, nowMs = Date.now()): Error {
+  if (APICallError.isInstance(error)) return error;
+  const agyError = toAgyError(error);
+  const spec = apiCallSpec(agyError, nowMs);
+  if (!spec) return agyError;
+  return new APICallError({
+    message: spec.message,
+    url: ACP_ERROR_URL,
+    requestBodyValues: {},
+    statusCode: spec.statusCode,
+    ...(spec.responseHeaders ? { responseHeaders: spec.responseHeaders } : {}),
+    responseBody: JSON.stringify({ error: { code: spec.bodyCode, message: spec.message } }),
+    isRetryable: false,
+    cause: agyError,
+  });
 }

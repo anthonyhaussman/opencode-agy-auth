@@ -1,11 +1,12 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  LanguageModelV3CallOptions,
-  LanguageModelV3FunctionTool,
-  LanguageModelV3Message,
-  LanguageModelV3StreamPart,
+import {
+  APICallError,
+  type LanguageModelV3CallOptions,
+  type LanguageModelV3FunctionTool,
+  type LanguageModelV3Message,
+  type LanguageModelV3StreamPart,
 } from "@ai-sdk/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -18,7 +19,7 @@ import {
   STILL_RUNNING_TEXT,
   TOOL_REMOVED_TEXT,
 } from "../../src/acp/constants";
-import { BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
+import { AgyAcpError, BRIDGE_NOT_CONNECTED_TEXT, TOS_DISABLED_TEXT } from "../../src/acp/errors";
 import {
   AgyAcpLanguageModel,
   COMPACTION_SYSTEM_TEXT,
@@ -961,16 +962,22 @@ describe("AgyAcpLanguageModel", () => {
     await waitFor(() => h.entries().length > 0);
   });
 
-  it("reports agy's 429 give-up text as one rate_limited error", async () => {
+  it("reports agy's 429 give-up text as one rate_limited APICallError", async () => {
     const retry = "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
     const final = "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk(retry), chunk(final)], reply: END }]);
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.code).toBe("rate_limited");
-    expect(errors[0].error.message).toContain("RESOURCE_EXHAUSTED (code 429)");
-    expect(errors[0].error.message).toContain("agy already retried");
+    const err = errors[0].error;
+    expect(APICallError.isInstance(err)).toBe(true);
+    expect(err.statusCode).toBe(429);
+    expect(err.isRetryable).toBe(false);
+    expect(err.cause).toBeInstanceOf(AgyAcpError);
+    expect(err.cause.code).toBe("rate_limited");
+    expect(JSON.parse(err.responseBody).error.code).toBe("rate_limit_exceeded");
+    expect(err.message).toContain("RESOURCE_EXHAUSTED (code 429)");
+    expect(err.message).toContain("agy already retried");
     expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
     expect(finishOf(parts)).toBeUndefined();
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
@@ -983,16 +990,67 @@ describe("AgyAcpLanguageModel", () => {
       "\n⚠ NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted\n",
       "agy reported NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted. Wait for the quota to reset or switch model.",
     ],
-  ])("reports non-retryable quota warning %j as rate_limited without claiming a retry", async (final, expected) => {
+  ])("reports non-retryable quota warning %j as quota_exceeded APICallError without claiming a retry", async (final, expected) => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk(final)], reply: END }]);
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.code).toBe("rate_limited");
-    expect(errors[0].error.message).toBe(expected);
+    const err = errors[0].error;
+    expect(APICallError.isInstance(err)).toBe(true);
+    expect(err.statusCode).toBe(429);
+    expect(err.isRetryable).toBe(false);
+    expect(err.cause).toBeInstanceOf(AgyAcpError);
+    expect(err.cause.code).toBe("rate_limited");
+    expect(JSON.parse(err.responseBody).error.code).toBe("quota_exceeded");
+    expect(err.message).toBe(expected);
     expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
     expect(finishOf(parts)).toBeUndefined();
     expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+  });
+
+  it("attaches retry-after header and local reset time for quota warnings with ISO UTC timestamp", async () => {
+    const nowMs = Date.parse("2026-12-21T22:00:00Z");
+    const final = "\n⚠ 5-hour usage limit reached. Resets at 2026-12-21T23:30:00Z\n";
+    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk(final)], reply: END }], {
+      deps: { now: () => nowMs },
+    });
+    const parts = await run(h, opts([user("hi")]));
+    const errors = errorsOf(parts);
+    expect(errors).toHaveLength(1);
+    const err = errors[0].error;
+    expect(APICallError.isInstance(err)).toBe(true);
+    expect(err.statusCode).toBe(429);
+    expect(err.responseHeaders).toEqual({ "retry-after": "5400" });
+    expect(err.message).toContain("(resets ");
+    expect(err.cause).toBeInstanceOf(AgyAcpError);
+    expect(err.cause.code).toBe("rate_limited");
+    expect(JSON.parse(err.responseBody).error.code).toBe("quota_exceeded");
+  });
+
+  it("emits APICallError 401 for auth_required and 400 for invalid_prompt", async () => {
+    const hAuth = harness([INIT, { expect: "authenticate", error: { code: -32000, message: "Authentication required" } }]);
+    const authParts = await run(hAuth, opts([user("hi")]));
+    const authErr = errorsOf(authParts)[0]?.error;
+    expect(APICallError.isInstance(authErr)).toBe(true);
+    expect(authErr.statusCode).toBe(401);
+    expect(authErr.isRetryable).toBe(false);
+    expect(authErr.cause).toBeInstanceOf(AgyAcpError);
+    expect(authErr.cause.code).toBe("auth_required");
+
+    const hPrompt = harness([
+      INIT,
+      AUTH,
+      NEW,
+      { expect: "session/prompt", error: { code: -32602, message: "Invalid prompt: exceeds token limit" } },
+    ]);
+    const promptParts = await run(hPrompt, opts([user("hi")]));
+    const promptErr = errorsOf(promptParts)[0]?.error;
+    expect(APICallError.isInstance(promptErr)).toBe(true);
+    expect(promptErr.statusCode).toBe(400);
+    expect(promptErr.isRetryable).toBe(false);
+    expect(promptErr.cause).toBeInstanceOf(AgyAcpError);
+    expect(promptErr.cause.code).toBe("invalid_prompt");
+    expect(JSON.parse(promptErr.responseBody).error.code).toBe("context_length_exceeded");
   });
 
   it("plugin_install_failure_is_error", async () => {
@@ -2556,8 +2614,13 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toBe(TOS_DISABLED_TEXT);
-    expect(errors[0].error.code).toBe("tos_disabled");
+    const err = errors[0].error;
+    expect(APICallError.isInstance(err)).toBe(true);
+    expect(err.statusCode).toBe(403);
+    expect(err.isRetryable).toBe(false);
+    expect(err.message).toBe(TOS_DISABLED_TEXT);
+    expect(err.cause).toBeInstanceOf(AgyAcpError);
+    expect(err.cause.code).toBe("tos_disabled");
     expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(true);
     expect(h.deps.pool.get("ses-1")).toBeDefined();
   });
