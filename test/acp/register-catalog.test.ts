@@ -6,6 +6,7 @@ import {
   DEFAULT_CONTEXT_LIMIT,
   ModelRegistry,
   registerCatalog,
+  type PriceSource,
 } from "../../src/acp/register-catalog";
 
 const A = [{ modelId: "m1", name: "Model One" }, { modelId: "m2" }];
@@ -602,5 +603,112 @@ describe("registerCatalog", () => {
       [AGY_ACP_PROVIDER_ID, "m2"],
     ]);
     expect(draftModelUpdate).not.toHaveBeenCalled();
+  });
+
+  it("copies model cost from editor.get(\"google\") or editor.get(\"google-vertex\") when priceSource is billed", async () => {
+    let providerTransform: ((editor: any) => void) | undefined;
+    let modelTransform: ((editor: any) => void) | undefined;
+    let source: PriceSource = "google";
+    const ctx = {
+      provider: { transform: (fn: (editor: any) => void) => void (providerTransform = fn) },
+      model: { transform: (fn: (editor: any) => void) => void (modelTransform = fn) },
+    };
+    const modelsList = [
+      { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { modelId: "unlisted-model", name: "Unlisted" },
+    ];
+    await registerCatalog(ctx, "aisdk:x", () => modelsList, () => source);
+
+    const googleCost = [{ input: 1.25, output: 10, cache: { read: 0.31, write: 0 } }];
+    const vertexCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    const upstreamProviders: Record<string, any> = {
+      google: {
+        models: new Map([["gemini-2.5-pro", { cost: googleCost }]]),
+      },
+      "google-vertex": {
+        // Plain object shape fallback (not a Map).
+        models: { "gemini-2.5-pro": { cost: vertexCost } },
+      },
+    };
+
+    const run = (withProviderModels: boolean) => {
+      const registered = new Map<string, any>();
+      const updateModel = (pid: string, mid: string, fn: (m: any) => void) => {
+        const rec: any = { id: mid, providerID: pid };
+        fn(rec);
+        registered.set(mid, rec);
+      };
+      providerTransform?.({
+        update: vi.fn(),
+        get: (id: string) => upstreamProviders[id],
+        ...(withProviderModels ? { models: { update: updateModel } } : {}),
+      });
+      if (!withProviderModels) modelTransform?.({ update: updateModel });
+      return registered;
+    };
+
+    const googleRegistered = run(true);
+    expect(googleRegistered.get("gemini-2.5-pro")?.cost).toEqual(googleCost);
+    expect(googleRegistered.get("gemini-2.5-pro")?.cost).not.toBe(googleCost);
+    expect(googleRegistered.get("gemini-2.5-pro")?.cost[0]).not.toBe(googleCost[0]);
+    googleRegistered.get("gemini-2.5-pro").cost[0].cache.read = 999;
+    expect(googleCost[0]!.cache.read).toBe(0.31);
+    expect(googleRegistered.get("unlisted-model")?.cost).toEqual([{ input: 0, output: 0, cache: { read: 0, write: 0 } }]);
+
+    source = "google-vertex";
+    const vertexRegistered = run(false);
+    expect(vertexRegistered.get("gemini-2.5-pro")?.cost).toEqual(vertexCost);
+    expect(vertexRegistered.get("gemini-2.5-pro")?.cost).not.toBe(vertexCost);
+    expect(vertexRegistered.get("unlisted-model")?.cost).toEqual([{ input: 0, output: 0, cache: { read: 0, write: 0 } }]);
+  });
+
+  it("keeps zero cost for OAuth subscriptions (priceSource undefined) or models absent from upstream catalog", async () => {
+    const zero = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+
+    // applyModelRecord ignores empty or non-array cost values.
+    const emptyCostRecord: any = {};
+    applyModelRecord(emptyCostRecord, { modelId: "m1" }, []);
+    expect(emptyCostRecord.cost).toEqual(zero);
+
+    const invalidCostRecord: any = {};
+    applyModelRecord(invalidCostRecord, { modelId: "m1" }, { input: 5 });
+    expect(invalidCostRecord.cost).toEqual(zero);
+
+    let providerTransform: ((editor: any) => void) | undefined;
+    let source: PriceSource = undefined;
+    await registerCatalog(
+      { provider: { transform: (fn: (editor: any) => void) => void (providerTransform = fn) } },
+      "aisdk:x",
+      () => [{ modelId: "gemini-2.5-pro" }, { modelId: "toString" }],
+      () => source,
+    );
+
+    const getSpy = vi.fn(() => ({
+      models: { "gemini-2.5-pro": { cost: [{ input: 2, output: 8, cache: { read: 0.5, write: 0 } }] } },
+    }));
+    const registered = new Map<string, any>();
+    const updateModel = (pid: string, mid: string, fn: (m: any) => void) => {
+      const rec: any = { id: mid, providerID: pid };
+      fn(rec);
+      registered.set(mid, rec);
+    };
+
+    providerTransform?.({ update: vi.fn(), get: getSpy, models: { update: updateModel } });
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(registered.get("gemini-2.5-pro")?.cost).toEqual(zero);
+
+    // Own-property check prevents prototype keys (e.g. "toString") from matching plain objects.
+    source = "google";
+    providerTransform?.({
+      update: vi.fn(),
+      get: () => ({ models: { other: { cost: [{ input: 3, output: 9 }] } } }),
+      models: { update: updateModel },
+    });
+    expect(registered.get("gemini-2.5-pro")?.cost).toEqual(zero);
+    expect(registered.get("toString")?.cost).toEqual(zero);
+
+    // Editor without get() keeps zero cost safely.
+    providerTransform?.({ update: vi.fn(), models: { update: updateModel } });
+    expect(registered.get("gemini-2.5-pro")?.cost).toEqual(zero);
   });
 });

@@ -110,12 +110,13 @@ function fakeCtx(
     reload: vi.fn(async () => {}),
     integrationReload: vi.fn(async () => {}),
     async apply(betweenProviderAndModel?: () => void) {
+      const getProvider = (id: string) => rec.providers.get(id);
       for (const fn of transforms.catalog) {
-        await fn({ provider: { update: updateProvider }, model: { update: updateModel } });
+        await fn({ provider: { update: updateProvider, get: getProvider }, model: { update: updateModel } });
       }
       const providerEditor = o.providerModels
-        ? { update: updateProvider, models: { update: updateModel } }
-        : { update: updateProvider };
+        ? { update: updateProvider, get: getProvider, models: { update: updateModel } }
+        : { update: updateProvider, get: getProvider };
       for (const fn of transforms.provider) await fn(providerEditor);
       betweenProviderAndModel?.();
       for (const fn of transforms.model) await fn({ update: updateModel });
@@ -946,6 +947,134 @@ describe("registerAgyAcpProvider: aisdk and session hooks", () => {
 
     await entry.handler({ model: { providerID: AGY_ACP_PROVIDER_ID }, messages: null });
     await entry.handler(undefined);
+  });
+
+  it("updates priceSource on auth switch and strips duplicate core/date and core/environment instructions in context hook", async () => {
+    const events = createEventStream();
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true });
+    ctx.event = { subscribe: events.subscribe };
+
+    const googleCost = [{ input: 1.25, output: 10, cache: { read: 0.31, write: 0 } }];
+    const vertexCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    const zeroCost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+    rec.providers.set("google", { id: "google", models: new Map([["gemini-2.5-pro", { cost: googleCost }]]) });
+    rec.providers.set("google-vertex", { id: "google-vertex", models: new Map([["gemini-2.5-pro", { cost: vertexCost }]]) });
+
+    // Start with Gemini API key so initial setup resolves billed priceSource before registerCatalog().
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "AIza-initial" };
+    const listModels = vi.fn(async () => ({
+      models: [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+      recognized: true,
+    }));
+    const reg = await register(ctx, { listModels });
+    await reg.modelsReady;
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(googleCost);
+
+    // Switch to Vertex ADC via credential.switched with identical model list -> must reload catalog with google-vertex pricing.
+    rec.reload.mockClear();
+    active = { type: "credential", id: "c2", label: "v", method: "external" };
+    credential = { type: "external", methodID: "agent-platform" };
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalled());
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(vertexCost);
+
+    // Switch same connection id from agent-platform to oauth-personal via deps.auth() -> reloads catalog back to zero cost.
+    rec.reload.mockClear();
+    credential = { type: "external", methodID: "oauth-personal" };
+    await reg.deps.auth();
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalled());
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(zeroCost);
+
+    // Switch back to Gemini API key via deps.auth() (identity change, same models) -> reloads catalog with google pricing.
+    rec.reload.mockClear();
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "AIza-switched" };
+    await reg.deps.auth();
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalled());
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(googleCost);
+
+    // Single context hook also strips duplicate core/date and core/environment instructions.
+    const contextHooks = rec.sessionHooks.filter((h) => h.name === "context");
+    expect(contextHooks).toHaveLength(1);
+    const ev: any = {
+      sessionID: "ses-ctx",
+      model: { id: "gemini-2.5-pro", providerID: AGY_ACP_PROVIDER_ID },
+      system: [
+        { text: "Plain system prompt" },
+        {
+          text: "Date\n\nRules\n\nEnv",
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/date", text: "Date" },
+                { key: "core/rules", text: "Rules" },
+                { key: "core/environment", text: "Env" },
+              ],
+            },
+          },
+        },
+        {
+          text: "Date only",
+          metadata: { experimental: { instructions: [{ key: "core/date", text: "Date only" }] } },
+        },
+      ],
+      messages: [],
+      options: {},
+    };
+    await contextHooks[0]!.handler(ev);
+    expect(ev.system).toEqual([
+      { text: "Plain system prompt" },
+      {
+        text: "Rules",
+        metadata: { experimental: { instructions: [{ key: "core/rules", text: "Rules" }] } },
+      },
+    ]);
+
+    // Other providers' system parts are untouched.
+    const otherSystem = [
+      {
+        text: "Date only",
+        metadata: { experimental: { instructions: [{ key: "core/date", text: "Date only" }] } },
+      },
+    ];
+    const otherEv: any = {
+      sessionID: "ses-ctx",
+      model: { id: "gpt-4", providerID: "openai" },
+      system: otherSystem,
+      messages: [],
+      options: {},
+    };
+    await contextHooks[0]!.handler(otherEv);
+    expect(otherEv.system).toBe(otherSystem);
+  });
+
+  it("applies billed priceSource before registerCatalog() when hydrating cached models from ctx.storage", async () => {
+    const vertexCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    active = { type: "credential", id: "c2", label: "v", method: "external" };
+    credential = { type: "external", methodID: "agent-platform" };
+    const cached = [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }];
+    const storageMap = new Map<string, string>([["catalog/credential:c2", JSON.stringify(cached)]]);
+    const storage: OpenCodeV2StorageDomain = {
+      get: async (key) => storageMap.get(key),
+      set: async (key, value) => void storageMap.set(key, value),
+      remove: async (key) => void storageMap.delete(key),
+    };
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true, storage });
+    rec.providers.set("google-vertex", {
+      id: "google-vertex",
+      models: new Map([["gemini-2.5-pro", { cost: vertexCost }]]),
+    });
+
+    // Keep listModels pending so catalog must rely purely on initial setup + hydrated cache.
+    const listModels = vi.fn(() => new Promise<{ models: any[]; recognized: boolean }>(() => {}));
+    await register(ctx, { listModels });
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(vertexCost);
   });
 });
 

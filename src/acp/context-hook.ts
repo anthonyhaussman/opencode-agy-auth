@@ -43,3 +43,54 @@ export function flagContextToolErrors(
     return changed ? { ...msg, content } : msg;
   });
 }
+
+const DUPLICATE_INSTRUCTION_KEYS = new Set(["core/date", "core/environment"]);
+
+/**
+ * Strips `core/date` and `core/environment` entries from OpenCode's structured
+ * `metadata.experimental.instructions` system parts because `agy` already
+ * injects date and environment context. Leaves plain parts and parts without
+ * those keys untouched by reference, drops parts when no sources remain, and
+ * never mutates inputs.
+ */
+export function stripDuplicateSystemInstructions(
+  system: ReadonlyArray<{ text: string; metadata?: Record<string, unknown> }>,
+): Array<{ text: string; metadata?: Record<string, unknown> }> {
+  const out: Array<{ text: string; metadata?: Record<string, unknown> }> = [];
+  for (const part of system) {
+    if (!part || !isRecord(part.metadata)) {
+      out.push(part);
+      continue;
+    }
+    const experimental = part.metadata.experimental;
+    if (!isRecord(experimental) || !Array.isArray(experimental.instructions)) {
+      out.push(part);
+      continue;
+    }
+    const instructions = experimental.instructions;
+    const kept = instructions.filter(
+      (entry) => !(isRecord(entry) && typeof entry.key === "string" && DUPLICATE_INSTRUCTION_KEYS.has(entry.key)),
+    );
+    if (kept.length === instructions.length) {
+      out.push(part);
+      continue;
+    }
+    if (kept.length === 0) continue;
+    const text = kept
+      .map((entry) => (isRecord(entry) && typeof entry.text === "string" ? entry.text : ""))
+      .filter((t) => t.length > 0)
+      .join("\n\n");
+    out.push({
+      ...part,
+      text,
+      metadata: {
+        ...part.metadata,
+        experimental: {
+          ...experimental,
+          instructions: kept,
+        },
+      },
+    });
+  }
+  return out;
+}
