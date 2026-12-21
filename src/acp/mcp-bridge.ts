@@ -287,7 +287,13 @@ export class McpBridge {
       });
       mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
         const name = request.params.name;
-        if (!tools.some((t) => t.name === name)) return errorResult(`Unknown OpenCode tool: ${name}`);
+        if (!tools.some((t) => t.name === name)) {
+          const hint =
+            tools.some((t) => t.name === "execute") && isActive("execute")
+              ? '. If this is a Code Mode tool, call "execute" and use search(...) to look up its JS path under tools.*.'
+              : "";
+          return errorResult(`Unknown OpenCode tool: ${name}${hint}`);
+        }
         const input = stripToolSummary(request.params.arguments ?? {});
         if (!isActive(name)) {
           pending.abandon(name, input);

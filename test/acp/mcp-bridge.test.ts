@@ -21,10 +21,10 @@ const TOOLS: BridgeToolDef[] = [
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let cleanup: Array<() => Promise<void>> = [];
 
-async function setup(softTimeoutMs: number | null = null) {
+async function setup(softTimeoutMs: number | null = null, tools: BridgeToolDef[] = TOOLS) {
   const pending = new PendingTools({ softTimeoutMs });
   const logs: string[] = [];
-  const bridge = await McpBridge.start({ tools: TOOLS, pending, log: (m) => logs.push(m) });
+  const bridge = await McpBridge.start({ tools, pending, log: (m) => logs.push(m) });
   cleanup.push(() => bridge.close());
   const client = new Client({ name: "t", version: "1" });
   await client.connect(
@@ -150,6 +150,34 @@ describe("McpBridge", () => {
     const unknown = await client.callTool({ name: "nope", arguments: {} });
     expect(unknown.isError).toBe(true);
     expect(text(unknown)).toContain("nope");
+  });
+
+  it("appends Code Mode execute/search hint on unknown tool when execute is offered", async () => {
+    const toolsWithExecute: BridgeToolDef[] = [
+      ...TOOLS,
+      { name: "execute", inputSchema: { type: "object", properties: { code: { type: "string" } } } },
+    ];
+    const { bridge, client } = await setup(null, toolsWithExecute);
+
+    const unknown = await client.callTool({ name: "github_get_issue", arguments: {} });
+    expect(unknown.isError).toBe(true);
+    expect(text(unknown)).toBe(
+      'Unknown OpenCode tool: github_get_issue. If this is a Code Mode tool, call "execute" and use search(...) to look up its JS path under tools.*.',
+    );
+
+    // If execute is removed mid-turn, omit the Code Mode hint.
+    bridge.setActiveTools(new Set(["read", "ping"]));
+    const afterRemoval = await client.callTool({ name: "github_get_issue", arguments: {} });
+    expect(afterRemoval.isError).toBe(true);
+    expect(text(afterRemoval)).toBe("Unknown OpenCode tool: github_get_issue");
+  });
+
+  it("keeps plain unknown tool message when execute is not offered", async () => {
+    const { client } = await setup();
+
+    const unknown = await client.callTool({ name: "github_get_issue", arguments: {} });
+    expect(unknown.isError).toBe(true);
+    expect(text(unknown)).toBe("Unknown OpenCode tool: github_get_issue");
   });
 
   it("validation_failure_routes_opencode_result_as_late", async () => {
