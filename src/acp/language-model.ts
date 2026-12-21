@@ -338,6 +338,31 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, cwd);
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
+      // Keep a parked tool turn on its existing process across instruction/tool changes
+      // until it settles; auth/cwd changes or zero-tool steps still respawn immediately.
+      const parked = deps.pool.get(key);
+      if (
+        parked &&
+        !parked.dead &&
+        parked.turn &&
+        ctx.tools.length > 0 &&
+        parked.config.fingerprint !== fingerprint &&
+        parked.config.auth.method === auth.method &&
+        parked.config.auth.identity === auth.identity &&
+        parked.config.session.cwd === cwd
+      ) {
+        const decision = decideSync(parked.record, o.prompt, parked.config.fingerprint);
+        if (
+          decision.kind === "continue" &&
+          !decision.aborted &&
+          decision.toolResults.some((r) => parked.pending.has(r.toolCallId))
+        ) {
+          parked.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
+          this.resolveToolResults(parked, decision);
+          await this.step(o, parked, decision.blocks, out);
+          return;
+        }
+      }
       let created = false;
       const record = await deps.store.get(key);
       // Resume the stored agy session when config and history prefix match (including after an
@@ -384,6 +409,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         return;
       }
       const live = acquired.value;
+      if (!created) live.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
       const forkedParent = created && live.forked ? forkParent : undefined;
       // A new process holds no history unless it resumed or forked an agy session: replay everything
       // (unless the config changed, which decideSync reports).

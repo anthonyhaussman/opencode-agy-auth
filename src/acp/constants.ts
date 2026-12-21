@@ -63,6 +63,7 @@ export const MODE_CONFIG_ID = "mode";
 export const STILL_RUNNING_TEXT =
   "Still running in OpenCode (waiting on execution or user permission); the result will be sent with the next message.";
 export const CANCELLED_TEXT = "Cancelled by user";
+export const TOOL_REMOVED_TEXT = "This tool is no longer available.";
 
 export const SESSION_HEADER = "x-opencode-session-id";
 export const KIND_HEADER = "x-opencode-request-kind";
