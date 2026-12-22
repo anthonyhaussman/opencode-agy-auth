@@ -266,13 +266,18 @@ export async function registerAgyAcpProvider(
     }
     const targetPriceSource = currentPriceSource;
     const reloaded = await registry.set(models);
+    if (disposed || gen !== generation) return;
     if (reloaded) {
       appliedPriceSource = targetPriceSource;
+      if (currentPriceSource !== appliedPriceSource && catalogRegistered) {
+        appliedPriceSource = currentPriceSource;
+        await registry.reloadNow();
+      }
       return;
     }
     const displayChanged = prevDisplayed !== undefined && !sameModels(prevDisplayed, registry.list());
     const priceChanged = currentPriceSource !== appliedPriceSource;
-    if ((displayChanged || (priceChanged && catalogRegistered)) && !disposed && gen === generation) {
+    if (displayChanged || (priceChanged && catalogRegistered)) {
       appliedPriceSource = currentPriceSource;
       await registry.reloadNow();
     }
@@ -484,29 +489,30 @@ export async function registerAgyAcpProvider(
   // agy runs on this machine; a remote workspace cannot use it.
   if (ctx.location?.workspaceID) return handle;
 
-  if (!reloadCatalog) {
-    log("warn", "agy-acp: host cannot reload the catalog; model list changes appear after restart");
-  }
-  if (catalogCache) {
-    const initialAuth = await resolveAuth(ctx);
-    if (disposed) return handle;
-    lastIdentity = initialAuth.identity;
-    registryIdentity = initialAuth.identity;
-    currentPriceSource = priceSourceFor(initialAuth.method);
-    appliedPriceSource = currentPriceSource;
-    const cached = await catalogCache.load(initialAuth.identity);
-    if (disposed) return handle;
-    if (cached && cached.length > 0) {
-      registry.hydrate(cached);
-      const activeCached = cached.filter((m) => !m.hidden);
-      if (activeCached.length > 0) lastGood.set(initialAuth.identity, activeCached);
-    }
-  }
-  probing = runProbe();
-  handle.ready = probing;
-  handle.modelsReady = discover();
-
   try {
+    if (!reloadCatalog) {
+      log("warn", "agy-acp: host cannot reload the catalog; model list changes appear after restart");
+    }
+    if (catalogCache) {
+      const initialAuth = await resolveAuth(ctx);
+      if (disposed) return handle;
+      lastIdentity = initialAuth.identity;
+      registryIdentity = initialAuth.identity;
+      currentPriceSource = priceSourceFor(initialAuth.method);
+      appliedPriceSource = currentPriceSource;
+      const cached = await catalogCache.load(initialAuth.identity);
+      if (disposed) return handle;
+      if (cached && cached.length > 0) {
+        registry.hydrate(cached);
+        const activeCached = cached.filter((m) => !m.hidden);
+        if (activeCached.length > 0) lastGood.set(initialAuth.identity, activeCached);
+      }
+    }
+    probing = runProbe();
+    handle.ready = probing;
+    handle.modelsReady = discover();
+
+    const registeredPriceSource = currentPriceSource;
     for (const reg of await registerCatalog(
       ctx,
       placeholderPackage(),
@@ -515,8 +521,12 @@ export async function registerAgyAcpProvider(
     )) {
       track(reg);
     }
-    appliedPriceSource = currentPriceSource;
+    appliedPriceSource = registeredPriceSource;
     catalogRegistered = true;
+    if (!disposed && currentPriceSource !== appliedPriceSource) {
+      appliedPriceSource = currentPriceSource;
+      await registry.reloadNow();
+    }
     track(await registerIntegration(ctx));
 
     track(
@@ -605,7 +615,7 @@ export async function registerAgyAcpProvider(
           try {
             if (disposed) return;
             const current = deps.pool.get(ev.sessionID);
-            if (current && !current.busy && !current.turn) {
+            if (current === live && !current.busy && !current.turn) {
               await deps.pool.release(ev.sessionID);
             }
           } finally {

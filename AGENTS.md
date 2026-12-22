@@ -8,17 +8,19 @@ The former direct Code Assist provider `google-agy` (OAuth, `models.json`, `agy_
 
 `index.ts` default-exports the v2 plugin from `src/acp/plugin.ts` (`agyPluginDefinition`, id `google-agy` kept from earlier releases; `setupAgyPlugin(ctx)` calls `registerAgyAcpProvider`). There is no `server()` v1 export. OpenCode contracts are declared locally in `src/acp/types.ts`, so the package depends on no `@opencode-ai/*` package.
 
-`src/acp/register.ts` (`registerAgyAcpProvider`) wires catalog, auth integration, the `aisdk` hook that supplies `AgyAcpLanguageModel`, and the `model.request` / `retry` session hooks (`decision = { retry: false }`: agy retries internally). Modules in `src/acp/`:
+`src/acp/register.ts` (`registerAgyAcpProvider`) wires catalog, auth integration, the `aisdk` hook that supplies `AgyAcpLanguageModel`, and the `model.request`, `retry` (`decision = { retry: false }`: agy retries internally), `context`, and `experimental.idle` session hooks. Modules in `src/acp/`:
 
 | File | Role |
 |---|---|
 | `constants.ts` | ids, env keys, timeouts, allowed built-ins, `MIN_AGY_VERSION` |
 | `binary.ts` | resolves `OPENCODE_AGY_PATH` or `agy` on `PATH`, probes the version, lists models |
-| `rpc.ts`, `process.ts` | NDJSON JSON-RPC connection and per-session `agy acp` process pool (startup 30 s, idle kill 5 min). Plain `spawn`, no shell; `session/new` always sends `mcpServers: []` |
+| `rpc.ts`, `process.ts` | NDJSON JSON-RPC connection and per-session `agy acp` process pool (startup 60 s, 10 s reload handover, idle kill 5 min). Plain `spawn`, no shell; `session/new` always sends `mcpServers: []` |
 | `mcp-bridge.ts` + `agy-plugin/bridge-proxy.mjs` | local MCP bridge (127.0.0.1, random port, 32-byte hex bearer token passed to the child only as `AGY_ACP_BRIDGE_URL` / `AGY_ACP_BRIDGE_TOKEN`). agy hard-times MCP calls out at 180 s; the bridge soft-replies at 170 s |
 | `agy-plugin.ts` | installs the shipped `agy-plugin/` as global agy plugin `opencode-bridge` via `agy plugin install` only (never edits `~/.gemini/config/*` by hand); one-time notice |
 | `permission.ts` | `allow_once` only for bridge `call_mcp_tool`, `reject_once` otherwise (agy `read_file` is rejected: reads go through OpenCode `read` so OpenCode permission rules apply). Allowed provider-executed built-ins: `list_resources`, `read_resource`, `manage_task`; any other tool name (including `read_file`) cancels the turn |
 | `tool-signature.ts` | compact per-tool argument signatures (<= 300 chars, e.g. `compress(topic: string, content: [{startId: string, ...}])`) for the tool index and bridge validation errors; the model cannot rely on agy's shared schema cache `~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/` |
+| `context-hook.ts` | stamps tool error/abort flags and trims duplicate `core/date` and `core/environment` system instructions |
+| `storage.ts` | `ctx.storage` session store and per-account catalog/context-limit cache |
 | `stream-map.ts`, `language-model.ts`, `live-session.ts`, `session-lock.ts`, `session-sync.ts`, `errors.ts` | ACP update to AI SDK stream mapping, language model, history sync, error classification |
 | `register-auth.ts`, `register-catalog.ts`, `sdk-placeholder.ts` | auth methods (Gemini API key and Vertex recommended; Google login is external, the plugin never reads agy tokens or the OS keyring), model catalog |
 | `debug.ts` | opt-in `AGY_ACP_DEBUG` log |

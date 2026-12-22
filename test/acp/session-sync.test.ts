@@ -1320,6 +1320,21 @@ describe("trailingUserStartIndex", () => {
     expect(trailingUserStartIndex([sys, user("a"), asst("b"), user("steer 1"), user("steer 2")])).toBe(2);
     expect(trailingUserStartIndex([sys, user("a"), asst("b")])).toBeUndefined();
   });
+
+  it("stops after lowered tool-media user messages (isToolMedia)", () => {
+    const tool = toolMsg("c1", "read", { type: "text", value: "ok" });
+    const toolMedia: LanguageModelV3Message = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", data: new Uint8Array([1, 2, 3]), mediaType: "image/png" },
+      ],
+    };
+    expect(isToolMedia(toolMedia)).toBe(true);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), tool, toolMedia, user("steer 1")])).toBe(4);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), tool, toolMedia, user("steer 1"), user("steer 2")])).toBe(4);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), tool, toolMedia])).toBeUndefined();
+  });
 });
 
 describe("decideForkDelta", () => {
