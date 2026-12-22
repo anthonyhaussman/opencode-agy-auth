@@ -522,7 +522,7 @@ export type SyncDecision =
 export function trailingUserStartIndex(prompt: LanguageModelV3Prompt): number | undefined {
   const msgs = prompt.filter((m) => m.role !== "system");
   let i = msgs.length;
-  while (i > 0 && msgs[i - 1]!.role === "user") i--;
+  while (i > 0 && msgs[i - 1]!.role === "user" && !isToolMedia(msgs[i - 1]!)) i--;
   return i < msgs.length ? i : undefined;
 }
 

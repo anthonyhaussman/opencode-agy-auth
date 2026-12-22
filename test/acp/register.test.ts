@@ -16,7 +16,7 @@ import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool, AgyProcessPoolRegistry } from "../../src/acp/process";
 import { lockSession } from "../../src/acp/session-lock";
 import { SessionStore } from "../../src/acp/session-sync";
-import { StorageSessionStore } from "../../src/acp/storage";
+import { CatalogCache, StorageSessionStore } from "../../src/acp/storage";
 import type { OpenCodeV2StorageDomain } from "../../src/acp/types";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -1073,6 +1073,173 @@ describe("registerAgyAcpProvider: aisdk and session hooks", () => {
     // Keep listModels pending so catalog must rely purely on initial setup + hydrated cache.
     const listModels = vi.fn(() => new Promise<{ models: any[]; recognized: boolean }>(() => {}));
     await register(ctx, { listModels });
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(vertexCost);
+  });
+
+  it("reloads catalog when discover resolves billed priceSource while registerCatalog is in flight", async () => {
+    const vertexCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    const zeroCost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+    const cached = [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }];
+    const storageMap = new Map<string, string>([["catalog/credential:c2", JSON.stringify(cached)]]);
+    const storage: OpenCodeV2StorageDomain = {
+      get: async (key) => storageMap.get(key),
+      set: async (key, value) => void storageMap.set(key, value),
+      remove: async (key) => void storageMap.delete(key),
+    };
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true, storage });
+    rec.providers.set("google-vertex", {
+      id: "google-vertex",
+      models: new Map([["gemini-2.5-pro", { cost: vertexCost }]]),
+    });
+
+    // Initial hydration resolves oauth-personal (priceSource = undefined), so provider.transform starts at zero cost.
+    active = { type: "credential", id: "c2", label: "v", method: "external" };
+    credential = { type: "external", methodID: "oauth-personal" };
+
+    let releaseModelTransform!: () => void;
+    const modelTransformGate = new Promise<void>((r) => (releaseModelTransform = r));
+    let resolveDiscoverAuth!: () => void;
+    const discoverAuthReady = new Promise<void>((r) => (resolveDiscoverAuth = r));
+
+    const origProviderTransform = ctx.provider.transform;
+    ctx.provider.transform = async (fn: any) => {
+      const res = origProviderTransform(fn);
+      // Host evaluates provider transform immediately while currentPriceSource is still undefined.
+      await rec.apply();
+      expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(zeroCost);
+      // Auth switches to billed Vertex ADC before discover() finishes resolveAuth while registerCatalog() is awaiting.
+      credential = { type: "external", methodID: "agent-platform" };
+      resolveDiscoverAuth();
+      return res;
+    };
+    const origModelTransform = ctx.model.transform;
+    ctx.model.transform = async (fn: any) => {
+      await modelTransformGate;
+      return origModelTransform(fn);
+    };
+
+    let listModelsResolved!: () => void;
+    const listModelsDone = new Promise<void>((r) => (listModelsResolved = r));
+    const listModels = vi.fn(async () => {
+      listModelsResolved();
+      return { models: cached, recognized: true };
+    });
+
+    const probe = vi.fn(async () => {
+      await discoverAuthReady;
+      return ready();
+    });
+
+    const regPromise = register(ctx, { probe, listModels });
+    // Let discover() finish setModels() with the identical cached model list while catalogRegistered is still false.
+    await listModelsDone;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(rec.reload).not.toHaveBeenCalled();
+
+    releaseModelTransform();
+    const reg = await regPromise;
+    await reg.modelsReady;
+
+    // registerCatalog() must detect that currentPriceSource shifted from undefined to google-vertex and reload.
+    expect(rec.reload).toHaveBeenCalled();
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(vertexCost);
+  });
+
+  it("prevents stale setModels generation from clobbering appliedPriceSource and reloads on mid-await price shift", async () => {
+    const events = createEventStream();
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true });
+    ctx.event = { subscribe: events.subscribe };
+
+    const googleCost = [{ input: 1.25, output: 10, cache: { read: 0.31, write: 0 } }];
+    const vertexCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    const zeroCost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+    rec.providers.set("google", { id: "google", models: new Map([["gemini-2.5-pro", { cost: googleCost }]]) });
+    rec.providers.set("google-vertex", { id: "google-vertex", models: new Map([["gemini-2.5-pro", { cost: vertexCost }]]) });
+
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "AIza-initial" };
+    let nextModels = [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }];
+    const listModels = vi.fn(async () => ({ models: nextModels, recognized: true }));
+    const reg = await register(ctx, { listModels });
+    await reg.modelsReady;
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(googleCost);
+
+    // Part 1: overlap an older generation (google) with a newer generation (oauth-personal).
+    rec.reload.mockClear();
+    let releaseStaleReload!: () => void;
+    let staleReloadStarted!: () => void;
+    const staleStarted = new Promise<void>((r) => (staleReloadStarted = r));
+    let pauseNextReload = true;
+    rec.reload.mockImplementation(async () => {
+      if (pauseNextReload) {
+        pauseNextReload = false;
+        staleReloadStarted();
+        await new Promise<void>((r) => (releaseStaleReload = r));
+      }
+    });
+
+    // Gen A updates models under google pricing and suspends inside registry.set().
+    reg.deps.onModels([{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro (stale)" }]);
+    await staleStarted;
+
+    // Gen B switches to oauth-personal with a newer model list and finishes first.
+    active = undefined;
+    credential = undefined;
+    nextModels = [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro (newer)" }];
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    // Gen A is paused in provider reload, so model reload only fires once Gen B finishes reloadNow().
+    await vi.waitFor(() => expect(rec.reload.mock.calls.filter(([k]) => k === "model")).toHaveLength(1));
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(zeroCost);
+
+    // Release Gen A: stale generation must NOT overwrite appliedPriceSource back to "google".
+    releaseStaleReload();
+    await vi.waitFor(() => expect(rec.reload.mock.calls.filter(([k]) => k === "model")).toHaveLength(2));
+
+    // Switching back to Gemini API key with the exact same models must still detect priceChanged and reload.
+    rec.reload.mockClear();
+    active = { type: "credential", id: "c1", label: "k", method: "key" };
+    credential = { type: "key", key: "AIza-back" };
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(rec.reload.mock.calls.filter(([k]) => k === "model")).toHaveLength(1));
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(googleCost);
+
+    // Part 2: currentPriceSource shifts mid-await within the same generation (reloaded === true).
+    rec.reload.mockClear();
+    active = { type: "credential", id: "c2", label: "v", method: "external" };
+    credential = { type: "external", methodID: "oauth-personal" };
+    events.push({ type: "credential.switched", data: { integrationID: AGY_ACP_PROVIDER_ID } });
+    await vi.waitFor(() => expect(rec.reload.mock.calls.filter(([k]) => k === "model")).toHaveLength(1));
+    await rec.apply();
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(zeroCost);
+
+    rec.reload.mockClear();
+    let releaseMidAwait!: () => void;
+    let midAwaitStarted!: () => void;
+    const midStarted = new Promise<void>((r) => (midAwaitStarted = r));
+    let pauseMid = true;
+    rec.reload.mockImplementation(async () => {
+      if (pauseMid) {
+        pauseMid = false;
+        midAwaitStarted();
+        await new Promise<void>((r) => (releaseMidAwait = r));
+      }
+    });
+
+    reg.deps.onModels([{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro (mid-await)" }]);
+    await midStarted;
+    // Same connection identity switches method to agent-platform without advancing generation.
+    credential = { type: "external", methodID: "agent-platform" };
+    await reg.deps.auth();
+    // Wait for deps.auth()'s reload to complete while onModels is still paused.
+    await vi.waitFor(() => expect(rec.reload.mock.calls.filter(([k]) => k === "model")).toHaveLength(1));
+    releaseMidAwait();
+    // onModels finishes its own reload (model #2) and sees currentPriceSource !== appliedPriceSource -> extra reload (model #3).
+    await vi.waitFor(() => expect(rec.reload.mock.calls.filter(([k]) => k === "model")).toHaveLength(3));
     await rec.apply();
     expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-2.5-pro`)?.cost).toEqual(vertexCost);
   });
@@ -2432,6 +2599,35 @@ describe("registerAgyAcpProvider: idle subagents and orphaned turns", () => {
     expect(pool.get("ses-race")).toBe(live);
   });
 
+  it("skips retiring a replacement process spawned while experimental.idle awaits session.get", async () => {
+    const { ctx, rec } = fakeCtx();
+    let resolveGet!: (v: any) => void;
+    ctx.session.get = vi.fn(() => new Promise((r) => (resolveGet = r)));
+
+    const pool = new AgyProcessPool<any>();
+    const oldDispose = vi.fn(async () => {});
+    const newDispose = vi.fn(async () => {});
+    const oldLive = { busy: false, turn: undefined, dispose: oldDispose };
+    const newLive = { busy: false, turn: undefined, dispose: newDispose };
+    await pool.acquire("ses-replace", "fp-1", async () => oldLive);
+
+    await register(ctx, { pool });
+    const handler = rec.hook("experimental.idle");
+
+    const idlePromise = handler({ sessionID: "ses-replace", background: [] });
+    await vi.waitFor(() => expect(ctx.session.get).toHaveBeenCalledTimes(1));
+
+    // Replace the session's process while ctx.session.get is in flight.
+    await pool.release("ses-replace");
+    await pool.acquire("ses-replace", "fp-2", async () => newLive);
+
+    resolveGet({ parentID: "ses-parent" });
+    await idlePromise;
+
+    expect(newDispose).not.toHaveBeenCalled();
+    expect(pool.get("ses-replace")).toBe(newLive);
+  });
+
   it("cancels orphaned parked turn on session.execution.failed and session.execution.interrupted when session is not actively driven", async () => {
     for (const eventType of [
       "session.execution.failed",
@@ -2999,5 +3195,35 @@ describe("registerAgyAcpProvider: poolRegistry reload handover", () => {
 
     await reg.dispose();
     expect(warm.disposed).toBe(1);
+  });
+
+  it("detaches poolRegistry when pre-registerCatalog setup throws so owners drops to zero and disposes", async () => {
+    const storage: OpenCodeV2StorageDomain = {
+      get: async () => undefined,
+      set: async () => {},
+      remove: async () => {},
+    };
+
+    // Case 1: resolveAuth fails before registerCatalog().
+    const poolRegistry1 = new AgyProcessPoolRegistry<any>(20);
+    const warm1 = { disposed: 0, dispose: async () => void warm1.disposed++ };
+    await poolRegistry1.pool.acquire("ses-pre-auth", "fp", async () => warm1 as any);
+    const { ctx: ctx1 } = fakeCtx({ storage });
+    Object.defineProperty(ctx1.integration, "connection", {
+      get() {
+        throw new Error("integration boom");
+      },
+    });
+    await expect(registerShared(ctx1, { poolRegistry: poolRegistry1 })).rejects.toThrow("integration boom");
+    await vi.waitFor(() => expect(warm1.disposed).toBe(1));
+
+    // Case 2: catalogCache.load fails before registerCatalog().
+    const poolRegistry2 = new AgyProcessPoolRegistry<any>(20);
+    const warm2 = { disposed: 0, dispose: async () => void warm2.disposed++ };
+    await poolRegistry2.pool.acquire("ses-pre-cache", "fp", async () => warm2 as any);
+    const { ctx: ctx2 } = fakeCtx({ storage });
+    vi.spyOn(CatalogCache.prototype, "load").mockRejectedValueOnce(new Error("storage boom"));
+    await expect(registerShared(ctx2, { poolRegistry: poolRegistry2 })).rejects.toThrow("storage boom");
+    await vi.waitFor(() => expect(warm2.disposed).toBe(1));
   });
 });
