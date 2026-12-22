@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.6.2](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.1...1.6.2) (2026-12-22)
+
+
+### Features
+
+* **acp:** adopt warm processes across reloads and 60s startup ([79d9d6c](https://github.com/anthonyhaussman/opencode-agy-auth/commit/79d9d6c77a7b5d2cde6a1ddbeda74355c0a06e4e))
+* **acp:** emit typed APICallError for OpenCode error classification ([2fff563](https://github.com/anthonyhaussman/opencode-agy-auth/commit/2fff56342a8954d1a8fb7f6f21e5dc01a86b16bd))
+* **acp:** hint Code Mode execute tool on unknown bridge tool calls ([3cb46b3](https://github.com/anthonyhaussman/opencode-agy-auth/commit/3cb46b343126c499bb4b88c7fb446d30e298488e))
+* **acp:** look up billed API pricing and trim duplicate instructions ([f892813](https://github.com/anthonyhaussman/opencode-agy-auth/commit/f892813b6d7204f93863b8b98da6c49adb1b6349))
+* **acp:** persist sessions and catalog with deprecated retention ([260b9ac](https://github.com/anthonyhaussman/opencode-agy-auth/commit/260b9ac46deb495e6362ed891cbe64a0d83729a8))
+* **acp:** retire idle subagents and cancel orphaned turns ([fa4b6fe](https://github.com/anthonyhaussman/opencode-agy-auth/commit/fa4b6fe58a59997bd40b4c7dcd01e6a730597c92))
+* **agy:** bump agy CLI to v1.6.2 ([53b9186](https://github.com/anthonyhaussman/opencode-agy-auth/commit/53b9186fbfa0dfedc4502993f38ed6e0076686bf))
+
+
+### Bug Fixes
+
+* **acp:** attach lowered tool media to tool results and keep filenames ([df646fa](https://github.com/anthonyhaussman/opencode-agy-auth/commit/df646fac4a69bfc8521169a5017aa560d2b60045))
+* **acp:** chain overlapping pool disposes and scope detach escalation ([6b2b00f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/6b2b00ffbfc95d223bb50ccd89b08442b61fc49f))
+* **acp:** defer process respawn while tool turn is parked ([5cc86f8](https://github.com/anthonyhaussman/opencode-agy-auth/commit/5cc86f88315555f669a5e25e46051d82628f3014))
+* **acp:** honor toolChoice none by offering no tools ([b639ef9](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b639ef9905936dec9a72797fb783219640e02203))
+* **acp:** ignore reasoning parts and merge text in message hashes ([b24320f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b24320fd2f576347b69207099d878123640d8525))
+* **acp:** preserve tool error and abort flags via context hook ([3ff106a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/3ff106a02b156fc2551f19e846c08551df4c42e2))
+* **acp:** resolve final review races, isToolMedia index, and docs ([31ece21](https://github.com/anthonyhaussman/opencode-agy-auth/commit/31ece2132bd166bbe950d3c9a4167021b14de951))
+
+
+### Documentation
+
+* **acp:** add claude-agent delta check ([fb8d1e9](https://github.com/anthonyhaussman/opencode-agy-auth/commit/fb8d1e972ad8837020a3a9764ab0f008981e94be))
+* **acp:** record OpenCode v2 host contracts ([2fa969b](https://github.com/anthonyhaussman/opencode-agy-auth/commit/2fa969b4aa261f4f7f2b92f78618675138ef9b95))
+
 ## [1.6.1](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.0...1.6.1) (2026-12-19)
 
 
