@@ -638,7 +638,7 @@ Date: 2026-12-19. OpenCode 2.6.4.
 
 ## OpenCode v2 Host Contracts for Turn, Lifecycle, Error, and Storage Improvements (PR #283)
 
-Date: 2026-12-22. Source: static audit of `anomalyco/opencode` (`packages/core`, `packages/plugin/src/promise`, and `packages/ai/src/provider-error.ts`) and unit tests in `test/acp/`. Not exercised in a live OpenCode host probe; `agy 1.6.1` wire behavior is unchanged.
+Date: 2026-12-22. Source: static audit of `anomalyco/opencode` (`packages/core`, `packages/plugin/src/promise`, and `packages/ai/src/provider-error.ts`) and unit tests in `test/acp/`. Not exercised in a live OpenCode host probe; `agy 1.6.1` wire behavior is unchanged. OpenCode claude-agent SHA: `8193043734`.
 
 - **`session.hook("context")` error and abort propagation**: `packages/core/src/aisdk.ts` flattens `ToolResultValue { type: "error" }` into `{ type: "text" }` and forwards `part.providerMetadata` as AI SDK `providerOptions`. `context-hook.ts` stamps `providerMetadata["google-agy-acp"] = { toolError, toolAborted }` without mutating input messages or sibling provider keys, so `session-sync.ts` preserves MCP `isError: true` and `language-model.ts` cancels parked turns when a tool is aborted.
 - **Lowered tool media (`isToolMedia`)**: OpenCode converts media returned by tools into a trailing `user` message whose first part is `{ type: "text", text: "Attached media from tool result:" }` followed by `file` parts. `session-sync.ts` folds these files onto the preceding tool outcome without overwriting inline images, renders them under `[tool]` in checkpoints, and excludes them from `trailingUserStartIndex` so crash recovery does not replay delivered media as user steering.
