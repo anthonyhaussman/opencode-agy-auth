@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.6.4](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.3...1.6.4) (2026-12-24)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.6.4 ([907658b](https://github.com/anthonyhaussman/opencode-agy-auth/commit/907658b4aef81ca5c7129d2db8a956591ee09c43))
+
+
+### Build System
+
+* **deps:** bump googleapis/release-please-action from 5.0.3 to 5.0.4 ([b7d4a06](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b7d4a060584e30183e8f9959c579cd6dc00ab0a9))
+* **deps:** bump hashgraph-online/ai-plugin-scanner-action ([5f6715f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/5f6715f9a4d960b40e708c9dcc706f4269cd9cfe))
+
 ## [1.6.3](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.2...1.6.3) (2026-12-23)
 
 
