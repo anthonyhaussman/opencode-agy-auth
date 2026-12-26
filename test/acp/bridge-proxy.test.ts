@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -428,5 +428,218 @@ describe("bridge-proxy", () => {
       { method: "initialize", sessionId: undefined },
       { method: "tools/list", sessionId: "sid-2" },
     ]);
+  });
+
+  it("sends Connection: close on every HTTP request", async () => {
+    const connections: Array<string | undefined> = [];
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      connections.push(req.headers.connection);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (body.method === "initialize") headers["Mcp-Session-Id"] = "sid-1";
+      res.writeHead(200, headers).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanup.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        }),
+    );
+    const port = (server.address() as AddressInfo).port;
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: `http://127.0.0.1:${port}/mcp`, AGY_ACP_BRIDGE_TOKEN: "tok" }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(async () => void child.kill());
+
+    const replies: Array<{ id?: number }> = [];
+    let buf = "";
+    const waitReplies = (count: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (replies.length >= count) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${count} replies, got ${replies.length}`)), 2000);
+        const onData = (chunk: Buffer) => {
+          buf += String(chunk);
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) replies.push(JSON.parse(line));
+            nl = buf.indexOf("\n");
+          }
+          if (replies.length >= count) {
+            clearTimeout(timer);
+            child.stdout.off("data", onData);
+            resolve();
+          }
+        };
+        child.stdout.on("data", onData);
+      });
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+    await waitReplies(1);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+    await waitReplies(2);
+
+    expect(connections).toEqual(["close", "close"]);
+  });
+
+  it("retries transient socket resets without exiting and preserves Mcp-Session-Id", async () => {
+    let connIndex = 0;
+    const seenMethods: string[] = [];
+    let recoveredSessionId: string | undefined;
+    const server = createNetServer((socket) => {
+      const idx = ++connIndex;
+      let raw = "";
+      socket.on("data", (chunk) => {
+        raw += chunk.toString("utf8");
+        const sep = raw.indexOf("\r\n\r\n");
+        if (sep === -1) return;
+        const head = raw.slice(0, sep);
+        const clMatch = /content-length:\s*(\d+)/i.exec(head);
+        const expectedLen = clMatch ? Number(clMatch[1]) : 0;
+        const bodyStr = raw.slice(sep + 4);
+        if (Buffer.byteLength(bodyStr, "utf8") < expectedLen) return;
+        const msg = JSON.parse(bodyStr);
+        seenMethods.push(msg.method);
+        if (idx === 1) {
+          const payload = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} });
+          socket.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-keep\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`,
+          );
+          return;
+        }
+        if (idx === 2 || idx === 3) {
+          socket.destroy();
+          return;
+        }
+        const sidMatch = /mcp-session-id:\s*([^\r\n]+)/i.exec(head);
+        recoveredSessionId = sidMatch?.[1]?.trim();
+        const payload = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+        socket.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`,
+        );
+      });
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: `http://127.0.0.1:${port}/mcp`, AGY_ACP_BRIDGE_TOKEN: "tok" }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(async () => void child.kill());
+
+    const replies: Array<{ id?: number; result?: any; error?: any }> = [];
+    let buf = "";
+    const waitReplies = (count: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (replies.length >= count) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${count} replies, got ${replies.length}`)), 3000);
+        const onData = (chunk: Buffer) => {
+          buf += String(chunk);
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) replies.push(JSON.parse(line));
+            nl = buf.indexOf("\n");
+          }
+          if (replies.length >= count) {
+            clearTimeout(timer);
+            child.stdout.off("data", onData);
+            resolve();
+          }
+        };
+        child.stdout.on("data", onData);
+      });
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+    await waitReplies(1);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+    await waitReplies(2);
+
+    expect(child.exitCode).toBeNull();
+    expect(replies[1]).toEqual({ jsonrpc: "2.0", id: 2, result: { tools: [] } });
+    expect(recoveredSessionId).toBe("sid-keep");
+    expect(seenMethods).toEqual(["initialize", "tools/list", "tools/list", "tools/list"]);
+  });
+
+  it("fails and exits 1 after exhausting retries on persistent socket resets", async () => {
+    let attempts = 0;
+    const server = createNetServer((socket) => {
+      attempts++;
+      socket.once("data", () => socket.destroy());
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: `http://127.0.0.1:${port}/mcp`, AGY_ACP_BRIDGE_TOKEN: "tok" }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" })}\n`);
+
+    const code: number = await new Promise((r) => child.on("exit", (c) => r(c ?? -1)));
+    expect(code).toBe(1);
+    expect(attempts).toBe(4);
+    const reply = JSON.parse(out.trim());
+    expect(reply).toMatchObject({ jsonrpc: "2.0", id: 9, error: { code: -32000 } });
+    expect(reply.error.message).toContain("OpenCode bridge unreachable");
+    expect(err).toContain("OpenCode bridge unreachable");
+  });
+
+  it("aborts retry backoff and exits 0 quickly on stdin EOF", async () => {
+    const server = createNetServer((socket) => {
+      socket.once("data", () => {
+        socket.destroy();
+      });
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const child = spawn(process.execPath, [proxy], {
+      env: env({ AGY_ACP_BRIDGE_URL: `http://127.0.0.1:${port}/mcp`, AGY_ACP_BRIDGE_TOKEN: "tok" }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(async () => void child.kill());
+    let out = "";
+    let err = "";
+    let markRetrying!: () => void;
+    const retrying = new Promise<void>((r) => (markRetrying = r));
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => {
+      err += String(d);
+      if (err.includes("retrying (1/3)")) markRetrying();
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" })}\n`);
+
+    await retrying;
+    const started = Date.now();
+    child.stdin.end();
+    const code: number | null = await new Promise((resolve) => child.once("exit", (c) => resolve(c)));
+    expect(code).toBe(0);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(out).toBe("");
   });
 });

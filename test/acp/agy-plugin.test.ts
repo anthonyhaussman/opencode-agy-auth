@@ -109,7 +109,7 @@ describe("template", () => {
     const dir = agyPluginTemplateDir();
     const plugin = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
     expect(plugin.name).toBe("opencode-bridge");
-    expect(AGY_PLUGIN_VERSION).toBe("1.2.0");
+    expect(AGY_PLUGIN_VERSION).toBe("1.2.1");
     expect(plugin.version).toBe(AGY_PLUGIN_VERSION);
 
     const primary = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8"));
