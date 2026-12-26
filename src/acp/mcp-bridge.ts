@@ -326,6 +326,8 @@ export class McpBridge {
     bridge.http = createServer((req, res) => {
       void bridge.handle(req, res);
     });
+    // Never kill idle loopback sockets at the 5s default behind a client's keep-alive pool.
+    bridge.http.keepAliveTimeout = 0;
     await new Promise<void>((resolve, reject) => {
       bridge.http.once("error", reject);
       bridge.http.listen(0, "127.0.0.1", () => resolve());
@@ -354,6 +356,8 @@ export class McpBridge {
           res.writeHead(400, { "Content-Type": "text/plain" }).end("Invalid JSON");
           return;
         }
+        // Close each POST connection after response so neither Bun nor Node pools stale sockets.
+        res.setHeader("Connection", "close");
         const messages = Array.isArray(parsed) ? parsed : [parsed];
         if (messages.some((m) => isInitializeRequest(m)) && this.current.transport.sessionId !== undefined) {
           const old = this.current;

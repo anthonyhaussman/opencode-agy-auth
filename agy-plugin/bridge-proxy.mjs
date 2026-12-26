@@ -5,10 +5,64 @@ import readline from "node:readline";
 const url = process.env.AGY_ACP_BRIDGE_URL;
 const token = process.env.AGY_ACP_BRIDGE_TOKEN;
 const shutdown = new AbortController();
+const RETRY_DELAYS_MS = [100, 250, 500];
+const TRANSIENT_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ECONNABORTED",
+  "UND_ERR_SOCKET",
+  "ConnectionClosed",
+]);
+const TRANSIENT_MESSAGE = /ECONNRESET|socket connection was closed unexpectedly|other side closed/i;
 let sessionId;
 let failing = false;
 let writeChain = Promise.resolve();
 let initPending = Promise.resolve();
+
+function errorChain(error) {
+  const out = [];
+  let cur = error;
+  for (let i = 0; i < 4 && cur && typeof cur === "object"; i++) {
+    out.push(cur);
+    cur = cur.cause;
+  }
+  return out;
+}
+
+function isTransientError(error) {
+  for (const item of errorChain(error)) {
+    if (typeof item.code === "string" && TRANSIENT_CODES.has(item.code)) return true;
+    if (typeof item.message === "string" && TRANSIENT_MESSAGE.test(item.message)) return true;
+  }
+  return false;
+}
+
+function formatError(error) {
+  if (!(error instanceof Error)) return String(error);
+  const cause = error.cause;
+  if (cause && typeof cause === "object") {
+    const code = typeof cause.code === "string" ? cause.code : "";
+    const msg = typeof cause.message === "string" ? cause.message : "";
+    const detail = code && msg ? `${code}: ${msg}` : code || msg;
+    if (detail && !error.message.includes(detail)) return `${error.message} (${detail})`;
+  }
+  return error.message;
+}
+
+function sleep(ms, signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function write(message) {
   const line = `${JSON.stringify(message)}\n`;
@@ -53,41 +107,58 @@ function parseBody(contentType, text) {
 
 async function send(message) {
   if (failing || shutdown.signal.aborted) return;
-  try {
-    const headers = {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    };
-    if (sessionId && message?.method !== "initialize") headers["Mcp-Session-Id"] = sessionId;
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(message),
-      signal: shutdown.signal,
-    });
-    const sid = res.headers.get("mcp-session-id");
-    if (sid) sessionId = sid;
-    const text = await res.text();
-    if (shutdown.signal.aborted) return;
-    for (const reply of parseBody(res.headers.get("content-type") ?? "", text)) {
-      // Transport-level errors (e.g. a pre-initialize server/discover) carry id null; agy
-      // drops replies it cannot correlate, so echo the request id.
-      if (reply && reply.error && reply.id == null && message.id !== undefined && message.id !== null) {
-        reply.id = message.id;
-      }
-      await write(reply);
-    }
-    if (!res.ok && !text.trim() && message.id !== undefined) {
-      await write({
-        jsonrpc: "2.0",
-        id: message.id,
-        error: { code: -32000, message: `OpenCode bridge returned HTTP ${res.status}` },
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    Connection: "close",
+  };
+  if (sessionId && message?.method !== "initialize") headers["Mcp-Session-Id"] = sessionId;
+  const body = JSON.stringify(message);
+
+  for (let attempt = 0; ; attempt++) {
+    if (failing || shutdown.signal.aborted) return;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        keepalive: false,
+        signal: shutdown.signal,
       });
+      const sid = res.headers.get("mcp-session-id");
+      if (sid) sessionId = sid;
+      const text = await res.text();
+      if (shutdown.signal.aborted) return;
+      for (const reply of parseBody(res.headers.get("content-type") ?? "", text)) {
+        // Transport-level errors (e.g. a pre-initialize server/discover) carry id null; agy
+        // drops replies it cannot correlate, so echo the request id.
+        if (reply && reply.error && reply.id == null && message.id !== undefined && message.id !== null) {
+          reply.id = message.id;
+        }
+        await write(reply);
+      }
+      if (!res.ok && !text.trim() && message.id !== undefined) {
+        await write({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32000, message: `OpenCode bridge returned HTTP ${res.status}` },
+        });
+      }
+      return;
+    } catch (error) {
+      if (failing || shutdown.signal.aborted) return;
+      if (attempt < RETRY_DELAYS_MS.length && isTransientError(error)) {
+        const delay = RETRY_DELAYS_MS[attempt];
+        process.stderr.write(
+          `bridge-proxy: transient error (${formatError(error)}), retrying (${attempt + 1}/${RETRY_DELAYS_MS.length}) in ${delay}ms\n`,
+        );
+        await sleep(delay, shutdown.signal);
+        continue;
+      }
+      await fail(message, formatError(error));
+      return;
     }
-  } catch (error) {
-    if (shutdown.signal.aborted) return;
-    await fail(message, error instanceof Error ? error.message : String(error));
   }
 }
 

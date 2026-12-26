@@ -493,6 +493,43 @@ describe("McpBridge resilience", () => {
     });
     expect(res.status).toBe(400);
   });
+
+  it("sends Connection: close on POST responses even when caller omits it", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    cleanup.push(() => bridge.close());
+    const headers = {
+      Authorization: `Bearer ${bridge.token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    };
+    const init = await fetch(bridge.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "x", version: "1" } },
+      }),
+    });
+    expect(init.status).toBe(200);
+    expect(init.headers.get("connection")).toBe("close");
+    expect(init.headers.get("keep-alive")).toBeNull();
+    const sid = init.headers.get("mcp-session-id");
+    expect(sid).toBeTruthy();
+    await init.text();
+
+    const list = await fetch(bridge.url, {
+      method: "POST",
+      headers: { ...headers, "Mcp-Session-Id": sid! },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    expect(list.status).toBe(200);
+    expect(list.headers.get("connection")).toBe("close");
+    const parsed = (await list.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(parsed.result.tools.map((t) => t.name)).toEqual(["read", "ping"]);
+  });
 });
 
 describe("PendingTools", () => {
