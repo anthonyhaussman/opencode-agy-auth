@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.6.5](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.4...1.6.5) (2026-12-29)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.6.5 ([05cfd4e](https://github.com/anthonyhaussman/opencode-agy-auth/commit/05cfd4e78a73ea8ffaef1a6a6bf45400f475da8f))
+
+
+### Bug Fixes
+
+* **acp:** prevent bridge keep-alive ECONNRESET ([1b3676d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/1b3676dac3f58972341ef866b8613fc29f0db30e)), refs [#292](https://github.com/anthonyhaussman/opencode-agy-auth/issues/292)
+
 ## [1.6.4](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.3...1.6.4) (2026-12-24)
 
 
