@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.6](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.5...1.6.6) (2026-12-30)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.6.6 ([01a8129](https://github.com/anthonyhaussman/opencode-agy-auth/commit/01a8129cb7f01f3d67eb377d24ea7650aaad914d))
+
 ## [1.6.5](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.4...1.6.5) (2026-12-29)
 
 
