@@ -16,17 +16,19 @@ export interface AgyPluginStamp {
   nodePath: string;
   dir: string;
   installedAt: number;
-  /** Extra env for the bridge process (BUN_BE_BUN under compiled OpenCode). */
+  /** Run the host executable as JavaScript under compiled Bun or Electron. */
   launchEnv?: Record<string, string>;
 }
 
 /**
  * Compiled OpenCode is a bun binary: running it with a script path starts
  * OpenCode itself unless BUN_BE_BUN=1 makes it behave as plain bun.
+ * Electron hosts likewise need ELECTRON_RUN_AS_NODE=1 to run the bridge script.
  */
 export function bridgeLaunchEnv(
-  versions: { bun?: string } = process.versions as { bun?: string },
+  versions: { node?: string; bun?: string; electron?: string } = process.versions,
 ): Record<string, string> | undefined {
+  if (versions.electron) return { ELECTRON_RUN_AS_NODE: "1" };
   return versions.bun ? { BUN_BE_BUN: "1" } : undefined;
 }
 
