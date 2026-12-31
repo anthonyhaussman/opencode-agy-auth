@@ -94,4 +94,15 @@ describe("README", () => {
     expect(readme).not.toContain("slkiser/opencode-quota/pull/555");
     expect(readme).not.toContain("is proposed in");
   });
+
+  it("documents personal Google login Terms of Service caveat", () => {
+    for (const needle of [
+      "https://antigravity.google/terms",
+      "raw model proxy",
+      "one-time appeal",
+      "Antigravity access only",
+    ]) {
+      expect(readme, needle).toContain(needle);
+    }
+  });
 });

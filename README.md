@@ -65,6 +65,9 @@ Pick a method when connecting the `google-agy-acp` provider:
 - **Vertex AI / Agent Platform** (recommended): uses your Application Default Credentials. Nothing is stored by OpenCode.
 - **Google login (personal or Gemini Enterprise / Workspace)**: sign in with `agy login` (or `agy` on older versions) in a terminal, then confirm the external method in OpenCode. The plugin never reads, refreshes or forwards agy's OAuth tokens and never reads the OS keyring.
 
+> [!NOTE]
+> **Personal Google login and Terms of Service:** Section 6 of the [Antigravity Terms of Service](https://antigravity.google/terms) permits unmodified `agy acp`, custom agents, and MCP servers. The same clause prohibits repurposing the Antigravity harness as a raw model proxy for an external agent loop. Because `google-agy-acp` disables built-in `agy` tools (`tools: []`) and lets OpenCode own the outer loop over MCP, personal accounts signed in with `agy login` carry automated enforcement risk. Suspensions affect Antigravity access only (leaving your broader Google account intact), and Google enforces a one-time appeal policy where a repeat suspension is permanent. To avoid this risk, use a **Gemini API key**, **Vertex AI / Agent Platform**, or OpenCode's built-in Google AI Ultra provider when eligible.
+
 ### What this provider changes on your machine
 
 - **Global agy plugin.** On first use the provider runs `agy plugin install` and adds the `opencode-bridge` plugin to agy's global plugins in `~/.gemini/config/plugins/`. A one-time notice is shown. Remove it at any time with `agy plugin uninstall opencode-bridge`. The plugin never edits `~/.gemini/config/*` by hand.
