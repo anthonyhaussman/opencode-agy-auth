@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.6.7](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.6...1.6.7) (2026-12-31)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.6.7 ([2969aa0](https://github.com/anthonyhaussman/opencode-agy-auth/commit/2969aa005f05b4a90e2c3c2bd392b74b0d13d2f6))
+
+
+### Bug Fixes
+
+* **acp:** launch Electron-hosted tool bridge in Node mode ([cb26e41](https://github.com/anthonyhaussman/opencode-agy-auth/commit/cb26e4136af3cdf7287c8cae698470976f1d1068))
+
+
+### Build System
+
+* **deps:** bump hashgraph-online/ai-plugin-scanner-action ([b1077d2](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b1077d25cbe5bbbeab96d2c455d4cd093286262c))
+
 ## [1.6.6](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.6.5...1.6.6) (2026-12-30)
 
 
